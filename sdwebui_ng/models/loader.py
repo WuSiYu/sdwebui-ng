@@ -48,10 +48,10 @@ if hasattr(torch, "float8_e5m2"):
 
 
 class _PythonPreadSafetensors:
-    """Zero-mmap, zero-RAM-spike streaming `.safetensors` reader using sequential `pread`/file seeks."""
+    """Zero-mmap, zero-RAM-spike streaming `.safetensors` reader using a reusable pinned DMA buffer."""
 
     def __init__(self, filepath: str, device: str = "cpu") -> None:
-        self._fp = open(filepath, "rb")
+        self._fp = open(filepath, "rb", buffering=4 * 1024 * 1024)
         self._device = torch.device(device)
         hdr_len_bytes = self._fp.read(8)
         if len(hdr_len_bytes) < 8:
@@ -61,16 +61,34 @@ class _PythonPreadSafetensors:
         raw_meta = json.loads(self._fp.read(hdr_len).decode("utf-8"))
         self._data_base = 8 + hdr_len
         self._specs: dict[str, tuple[str, list[int], int, int]] = {}
+        max_nbytes = 0
         for k, info in raw_meta.items():
             if k == "__metadata__":
                 continue
-            s, e = info["data_offsets"]
-            self._specs[k] = (info["dtype"], info["shape"], int(s), int(e))
+            s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+            self._specs[k] = (info["dtype"], info["shape"], s, e)
+            if e - s > max_nbytes:
+                max_nbytes = e - s
+
+        self._staging_u8: torch.Tensor | None = None
+        self._staging_mv: memoryview | None = None
+        if max_nbytes > 0:
+            cap = min(max_nbytes, 256 * 1024 * 1024)
+            if self._device.type == "cuda":
+                try:
+                    self._staging_u8 = torch.empty((cap,), dtype=torch.uint8, device="cpu", pin_memory=True)
+                except RuntimeError:
+                    self._staging_u8 = torch.empty((cap,), dtype=torch.uint8, device="cpu")
+            else:
+                self._staging_u8 = torch.empty((cap,), dtype=torch.uint8, device="cpu")
+            self._staging_mv = memoryview(self._staging_u8.numpy())
 
     def __enter__(self) -> _PythonPreadSafetensors:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        self._staging_mv = None
+        self._staging_u8 = None
         self._fp.close()
 
     def keys(self) -> list[str]:
@@ -85,8 +103,27 @@ class _PythonPreadSafetensors:
         nbytes = e - s
         if nbytes == 0:
             return torch.empty(shape, dtype=dt, device=self._device)
+
+        target_pos = self._data_base + s
+        if self._fp.tell() != target_pos:
+            self._fp.seek(target_pos)
+
+        if self._staging_u8 is not None and self._staging_mv is not None and nbytes <= len(self._staging_mv):
+            mv = self._staging_mv[:nbytes]
+            got = 0
+            while got < nbytes:
+                n = self._fp.readinto(mv[got:])
+                if not n:
+                    raise EOFError(f"Unexpected EOF reading tensor {name}")
+                got += n
+            cpu_view = self._staging_u8[:nbytes].view(dt).reshape(shape)
+            if self._device.type == "cpu":
+                return cpu_view.clone()
+            out = torch.empty(shape, dtype=dt, device=self._device)
+            out.copy_(cpu_view, non_blocking=False)
+            return out
+
         buf = bytearray(nbytes)
-        self._fp.seek(self._data_base + s)
         mv = memoryview(buf)
         got = 0
         while got < nbytes:
