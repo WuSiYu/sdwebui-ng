@@ -17,6 +17,7 @@ from tqdm import tqdm
 
 from sdwebui_ng.config import GLOBAL_OPTS
 from sdwebui_ng.hardware import get_hardware_profile
+from sdwebui_ng.models.loader import open_safetensors_compat
 
 # Exact A1111 shared.py latent_upscale_modes
 LATENT_UPSCALE_MODES: dict[str, dict[str, object]] = {
@@ -159,7 +160,19 @@ def _load_spandrel_descriptor(weight_path: Path, device: torch.device) -> spandr
         return _SPANDREL_CACHE[key]
 
     loader = spandrel.ModelLoader(device=device)
-    desc = loader.load_from_file(str(weight_path))
+    try:
+        desc = loader.load_from_file(str(weight_path))
+    except OSError:
+        if weight_path.suffix.lower() != ".safetensors":
+            raise
+        from spandrel.__helpers.canonicalize import canonicalize_state_dict
+
+        sd: dict[str, torch.Tensor] = {}
+        with open_safetensors_compat(weight_path, device=str(device)) as sf:
+            iter_keys = sf.offset_keys() if hasattr(sf, "offset_keys") else sf.keys()
+            for k in iter_keys:
+                sd[k] = sf.get_tensor(k).to(device=device)
+        desc = loader.load_from_state_dict(canonicalize_state_dict(sd))
     if not isinstance(desc, spandrel.ImageModelDescriptor):
         raise TypeError(f"Unsupported non-image spandrel model: {weight_path}")
 

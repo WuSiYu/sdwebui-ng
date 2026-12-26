@@ -12,9 +12,10 @@ from pathlib import Path
 import re
 from typing import Any
 
-from safetensors import safe_open
 import torch
 import torch.nn as nn
+
+from sdwebui_ng.models.loader import open_safetensors_compat
 
 
 class LoRAManager:
@@ -140,9 +141,10 @@ class LoRAManager:
             path = self.available_loras[lora_name]
             sd: dict[str, torch.Tensor] = {}
             if path.suffix.lower() == ".safetensors":
-                with safe_open(str(path), framework="pt", device="cuda") as f:
-                    for k in f.keys():
-                        sd[k] = f.get_tensor(k)
+                with open_safetensors_compat(path, device="cuda") as f:
+                    iter_keys = f.offset_keys() if hasattr(f, "offset_keys") else f.keys()
+                    for k in iter_keys:
+                        sd[k] = f.get_tensor(k).to(device="cuda")
             else:
                 raw = torch.load(str(path), map_location="cuda", weights_only=True)
                 sd = raw.get("state_dict", raw) if isinstance(raw, dict) else {}

@@ -8,11 +8,15 @@ Features:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
+import struct
 import time
+from typing import Iterator
 
 from safetensors import safe_open
 import torch
@@ -24,6 +28,132 @@ from sdwebui_ng.models.vae_sdxl import SDXLAutoencoderKL
 
 
 _HASH_CACHE_FILE = WORKSPACE_ROOT / ".cache" / "model_hashes.json"
+
+_SAFETENSORS_DTYPE_MAP: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+if hasattr(torch, "float8_e4m3fn"):
+    _SAFETENSORS_DTYPE_MAP["F8_E4M3"] = torch.float8_e4m3fn
+if hasattr(torch, "float8_e5m2"):
+    _SAFETENSORS_DTYPE_MAP["F8_E5M2"] = torch.float8_e5m2
+
+
+class _PythonPreadSafetensors:
+    """Zero-mmap, zero-RAM-spike streaming `.safetensors` reader using sequential `pread`/file seeks."""
+
+    def __init__(self, filepath: str, device: str = "cpu") -> None:
+        self._fp = open(filepath, "rb")
+        self._device = torch.device(device)
+        hdr_len_bytes = self._fp.read(8)
+        if len(hdr_len_bytes) < 8:
+            self._fp.close()
+            raise ValueError(f"Truncated safetensors file: {filepath}")
+        (hdr_len,) = struct.unpack("<Q", hdr_len_bytes)
+        raw_meta = json.loads(self._fp.read(hdr_len).decode("utf-8"))
+        self._data_base = 8 + hdr_len
+        self._specs: dict[str, tuple[str, list[int], int, int]] = {}
+        for k, info in raw_meta.items():
+            if k == "__metadata__":
+                continue
+            s, e = info["data_offsets"]
+            self._specs[k] = (info["dtype"], info["shape"], int(s), int(e))
+
+    def __enter__(self) -> _PythonPreadSafetensors:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._fp.close()
+
+    def keys(self) -> list[str]:
+        return list(self._specs.keys())
+
+    def offset_keys(self) -> list[str]:
+        return [k for k, _ in sorted(self._specs.items(), key=lambda kv: kv[1][2])]
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        dt_str, shape, s, e = self._specs[name]
+        dt = _SAFETENSORS_DTYPE_MAP[dt_str]
+        nbytes = e - s
+        if nbytes == 0:
+            return torch.empty(shape, dtype=dt, device=self._device)
+        buf = bytearray(nbytes)
+        self._fp.seek(self._data_base + s)
+        mv = memoryview(buf)
+        got = 0
+        while got < nbytes:
+            n = self._fp.readinto(mv[got:])
+            if not n:
+                raise EOFError(f"Unexpected EOF reading tensor {name}")
+            got += n
+        cpu_t = torch.frombuffer(buf, dtype=dt).reshape(shape)
+        if self._device.type == "cpu":
+            return cpu_t.clone()
+        return cpu_t.to(device=self._device)
+
+
+def _acquire_safetensors_reader(path_str: str, device: str):
+    # Tier 1: Fast zero-copy mmap -> target device
+    ctx = None
+    entered = False
+    try:
+        ctx = safe_open(path_str, framework="pt", device=device)
+        handle = ctx.__enter__()
+        entered = True
+        if device != "cpu":
+            ks = handle.offset_keys() if hasattr(handle, "offset_keys") else handle.keys()
+            if ks:
+                _ = handle.get_tensor(ks[0])
+        return ctx, handle
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except OSError:
+        if entered and ctx is not None:
+            ctx.__exit__(None, None, None)
+
+    # Tier 2: safetensors >= 0.8.0 native Rust `pread` backend (tries target CUDA device, then CPU)
+    candidates = [device, "cpu"] if device != "cpu" else ["cpu"]
+    for target_dev in candidates:
+        ctx = None
+        entered = False
+        try:
+            ctx = safe_open(path_str, framework="pt", device=target_dev, backend="pread")
+            handle = ctx.__enter__()
+            entered = True
+            if target_dev != "cpu":
+                ks = handle.offset_keys() if hasattr(handle, "offset_keys") else handle.keys()
+                if ks:
+                    _ = handle.get_tensor(ks[0])
+            return ctx, handle
+        except (OSError, TypeError):
+            if entered and ctx is not None:
+                ctx.__exit__(None, None, None)
+            continue
+
+    # Tier 3: Pure-Python sequential buffered reader (works on every filesystem & safetensors version)
+    py_ctx = _PythonPreadSafetensors(path_str, device=device)
+    return py_ctx, py_ctx.__enter__()
+
+
+@contextlib.contextmanager
+def open_safetensors_compat(filepath: str | Path, device: str = "cpu") -> Iterator[object]:
+    """Opens `.safetensors` lazily via `mmap` when supported, automatically falling back to
+    non-mmap `pread` streaming when `mmap(2)` fails with `ENODEV` (`os error 19`, e.g. WSL2 `/mnt/*`
+    9p DrvFs mounts, VirtioFS, SMB, or NFS) or when direct CUDA `safe_open` is unsupported.
+    """
+    ctx, handle = _acquire_safetensors_reader(str(filepath), device)
+    try:
+        yield handle
+    finally:
+        ctx.__exit__(None, None, None)
 
 
 def compute_autov2_hash(filepath: Path) -> tuple[str, str]:
@@ -138,21 +268,22 @@ def load_sdxl_checkpoint_fast(
 
     dev_str = f"cuda:{dev.index or 0}" if dev.type == "cuda" else "cpu"
 
-    # 2. Stream tensors directly from mmap'd safetensors into GPU memory!
-    with safe_open(str(ckpt_path), framework="pt", device=dev_str) as f:
-        for key in f.keys():
+    # 2. Stream tensors sequentially from safetensors into GPU memory (mmap with automatic WSL2/9p pread fallback)!
+    with open_safetensors_compat(ckpt_path, device=dev_str) as f:
+        iter_keys = f.offset_keys() if hasattr(f, "offset_keys") else f.keys()
+        for key in iter_keys:
             if key.startswith(p_u):
-                sd_unet[key[len(p_u) :]] = f.get_tensor(key).to(dtype=unet_dtype)
+                sd_unet[key[len(p_u) :]] = f.get_tensor(key).to(device=dev, dtype=unet_dtype)
             elif key.startswith(p_g):
                 sub = key[len(p_g) :]
                 if sub != "logit_scale" and not sub.startswith("visual.") and sub != "attn_mask":
-                    sd_clip_g[sub] = f.get_tensor(key).to(dtype=unet_dtype)
+                    sd_clip_g[sub] = f.get_tensor(key).to(device=dev, dtype=unet_dtype)
             elif key.startswith(p_l):
                 sub = key[len(p_l) :]
                 if sub != "text_model.embeddings.position_ids":
-                    sd_clip_l[sub] = f.get_tensor(key).to(dtype=unet_dtype)
+                    sd_clip_l[sub] = f.get_tensor(key).to(device=dev, dtype=unet_dtype)
             elif key.startswith(p_v) and external_vae_path is None:
-                sd_vae[key[len(p_v) :]] = f.get_tensor(key).to(dtype=vae_dtype)
+                sd_vae[key[len(p_v) :]] = f.get_tensor(key).to(device=dev, dtype=vae_dtype)
 
     vae_name = "None"
     vae_shorthash: str | None = None
@@ -162,11 +293,12 @@ def load_sdxl_checkpoint_fast(
             vae_name = ext_p.name
             vae_shorthash, _ = compute_autov2_hash(ext_p)
             if ext_p.suffix.lower() == ".safetensors":
-                with safe_open(str(ext_p), framework="pt", device=dev_str) as vf:
-                    for k in vf.keys():
+                with open_safetensors_compat(ext_p, device=dev_str) as vf:
+                    v_keys = vf.offset_keys() if hasattr(vf, "offset_keys") else vf.keys()
+                    for k in v_keys:
                         clean_k = k[len(p_v) :] if k.startswith(p_v) else k
                         if not clean_k.startswith("loss."):
-                            sd_vae[clean_k] = vf.get_tensor(k).to(dtype=vae_dtype)
+                            sd_vae[clean_k] = vf.get_tensor(k).to(device=dev, dtype=vae_dtype)
             else:
                 raw_v = torch.load(str(ext_p), map_location=dev, weights_only=True)
                 raw_sd = raw_v.get("state_dict", raw_v)
