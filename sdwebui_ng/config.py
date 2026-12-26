@@ -1,0 +1,126 @@
+"""Configuration and directory management for sdwebui-ng."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
+LEGACY_WEBUI_ROOT = Path(os.environ.get("SDWEBUI_LEGACY_ROOT", os.path.expanduser("~/stable-diffusion-webui")))
+
+
+@dataclass
+class EngineOptions:
+    """A1111-compatible generation & modern engine options."""
+
+    # Model & VAE
+    sd_model_checkpoint: str = ""  # Empty = auto-select first discovered SDXL checkpoint in models/Stable-diffusion
+    sd_vae: str = "Automatic"  # "Automatic", "None" (built-in), or filename in models/VAE
+    vae_precision: str = "bf16"  # "bf16" (Ampere+ fast & overflow-free; auto-falls back to fp32 on Turing sm_75) or "fp32"
+    enable_tiled_vae: bool = True
+    tiled_vae_Threshold_px: int = 2048 * 2048  # auto-clamped per GPU VRAM tier or on OOM fallback
+
+    # A1111 Math Parity Settings
+    CLIP_stop_at_last_layers: int = 2
+    sdxl_clip_l_skip: bool = False
+    sdxl_crop_top: int = 0
+    sdxl_crop_left: int = 0
+    emphasis: str = "Original"  # "Original", "No norm", "Ignore", "None"
+    comma_padding_backtrack: int = 20
+    enable_prompt_comments: bool = True
+    randn_source: str = "GPU"  # "GPU", "CPU", "NV"
+    eta_noise_seed_delta: int = 0
+    eta_ancestral: float = 1.0
+    eta_ddim: float = 0.0
+    s_churn: float = 0.0
+    s_tmin: float = 0.0
+    s_tmax: float = 0.0
+    s_noise: float = 1.0
+    sgm_noise_multiplier: bool = False
+    always_discard_next_to_last_sigma: bool = False
+    img2img_fix_steps: bool = False
+    pad_cond_uncond: bool = False
+
+    # Aggressive Hardware & Algorithmic Accelerations
+    use_triton_kernels: bool = True
+    use_cudagraph: bool = True
+    use_vae_cudagraph: bool = True
+    use_l2_persistence: bool = True
+    attention_backend: str = "cudnn_sdpa"  # "cudnn_sdpa" (Exact-Fast) or "sage_int8" (SageAttention-2)
+    enable_fp8_linear: bool = False  # Blackwell FP8 (_scaled_mm) FFN/Linear turbo
+    enable_late_cfg_cache: bool = False  # Reuse CFG delta in final 25% low-sigma steps
+    late_cfg_start_ratio: float = 0.78
+    enable_deepcache: bool = False  # Reuse deep 1280-ch features on alternating middle steps
+    deepcache_interval: int = 2
+    deepcache_start_ratio: float = 0.2
+    deepcache_end_ratio: float = 0.85
+
+    # Output & Saving
+    samples_save: bool = True
+    samples_format: str = "png"
+    enable_pnginfo: bool = True
+    save_to_dirs: bool = True
+    live_previews_enable: bool = True
+    show_progress_every_n_steps: int = 5
+    show_tqdm: bool = True
+
+    # Directories
+    models_dir: str = field(
+        default_factory=lambda: str(
+            LEGACY_WEBUI_ROOT / "models" if (LEGACY_WEBUI_ROOT / "models").exists() else WORKSPACE_ROOT / "models"
+        )
+    )
+    embeddings_dir: str = field(
+        default_factory=lambda: str(
+            LEGACY_WEBUI_ROOT / "embeddings"
+            if (LEGACY_WEBUI_ROOT / "embeddings").exists()
+            else WORKSPACE_ROOT / "embeddings"
+        )
+    )
+    outputs_dir: str = field(default_factory=lambda: str(WORKSPACE_ROOT / "outputs"))
+    legacy_outputs_dir: str = field(default_factory=lambda: str(LEGACY_WEBUI_ROOT / "outputs"))
+
+    def ensure_local_dirs(self) -> None:
+        """Ensures local workspace model/output directories exist without touching read-only external mounts."""
+        mroot = Path(self.models_dir)
+        if mroot == WORKSPACE_ROOT / "models":
+            for sub in ("Stable-diffusion", "VAE", "Lora", "SwinIR", "ESRGAN", "RealESRGAN"):
+                (mroot / sub).mkdir(parents=True, exist_ok=True)
+        eroot = Path(self.embeddings_dir)
+        if eroot == WORKSPACE_ROOT / "embeddings":
+            eroot.mkdir(parents=True, exist_ok=True)
+        try:
+            Path(self.outputs_dir).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def update_from_dict(self, data: dict[str, Any]) -> None:
+        for k, v in data.items():
+            if hasattr(self, k):
+                setattr(self, k, v)
+
+    def save(self, path: Path | None = None) -> None:
+        target = path or (WORKSPACE_ROOT / "config.json")
+        target.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> EngineOptions:
+        target = path or (WORKSPACE_ROOT / "config.json")
+        opts = cls()
+        if target.exists():
+            try:
+                opts.update_from_dict(json.loads(target.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        return opts
+
+
+GLOBAL_OPTS = EngineOptions.load()
+GLOBAL_OPTS.ensure_local_dirs()

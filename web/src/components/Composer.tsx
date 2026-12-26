@@ -1,0 +1,716 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  ArrowLeftRight,
+  ArrowUp,
+  ChevronDown,
+  History,
+  ImageUp,
+  Plus,
+  RotateCcw,
+  Shuffle,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
+import type { BootstrapData, Img2ImgState, Txt2ImgState } from "../types";
+import { useI18n } from "../i18n";
+import { adjustPromptWeightOnTextarea } from "../utils/prompt";
+import { BatchCountSelector } from "./BatchCountSelector";
+
+const SIZE_PRESETS = [
+  { label: "1024 × 1536", tag: "2:3", w: 1024, h: 1536 },
+  { label: "832 × 1216", tag: "2:3", w: 832, h: 1216 },
+  { label: "1536 × 2304", tag: "2:3", w: 1536, h: 2304 },
+  { label: "1024 × 1024", tag: "1:1", w: 1024, h: 1024 },
+  { label: "1536 × 1024", tag: "3:2", w: 1536, h: 1024 },
+];
+
+type PopoverId = "size" | "sampling" | "batch" | "seed" | "hires" | "lora" | null;
+
+interface ComposerProps {
+  mode: "txt2img" | "img2img";
+  state: Txt2ImgState | Img2ImgState;
+  onChange: (patch: Partial<Txt2ImgState & Img2ImgState>) => void;
+  boot: BootstrapData | null;
+  lastSeed: number;
+  isGenerating: boolean;
+  stoppingAfterCurrent?: boolean;
+  onGenerate: () => void;
+  onInterrupt: () => void;
+  onImportPngFile: (file: File) => void;
+  onParseText: () => void;
+  onLoadLastParams: () => void;
+}
+
+function fitTextareaHeight(el: HTMLTextAreaElement | null, minPx: number, maxPx: number) {
+  if (!el) return;
+  el.style.height = "0px";
+  const next = Math.min(maxPx, Math.max(minPx, el.scrollHeight));
+  el.style.height = `${next}px`;
+}
+
+export const Composer: React.FC<ComposerProps> = ({
+  mode,
+  state,
+  onChange,
+  boot,
+  lastSeed,
+  isGenerating,
+  stoppingAfterCurrent = false,
+  onGenerate,
+  onInterrupt,
+  onImportPngFile,
+  onParseText,
+  onLoadLastParams,
+}) => {
+  const { t } = useI18n();
+  const [openPop, setOpenPop] = useState<PopoverId>(null);
+  const popTitles: Record<Exclude<PopoverId, null>, string> = {
+    size: t("画布尺寸", "Canvas Size"),
+    sampling: t("采样参数", "Sampling"),
+    batch: t("生成张数", "Batch Count"),
+    seed: t("随机种子", "Seed"),
+    hires: t("高清修复", "Hires. fix"),
+    lora: t("插入 LoRA", "Insert LoRA"),
+  };
+  const [dragOver, setDragOver] = useState(false);
+  const [loraWeight, setLoraWeight] = useState(0.8);
+  const [loraFilter, setLoraFilter] = useState("");
+
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const posRef = useRef<HTMLTextAreaElement | null>(null);
+  const negRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const syncHeights = useCallback(() => {
+    fitTextareaHeight(posRef.current, 104, 440);
+    fitTextareaHeight(negRef.current, 60, 260);
+  }, []);
+
+  useLayoutEffect(() => {
+    syncHeights();
+  }, [state.prompt, state.negative_prompt, syncHeights]);
+
+  useEffect(() => {
+    window.addEventListener("resize", syncHeights);
+    return () => window.removeEventListener("resize", syncHeights);
+  }, [syncHeights]);
+
+  useEffect(() => {
+    if (!openPop) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpenPop(null);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [openPop]);
+
+  const handleKeyDown = (
+    e: React.KeyboardEvent<HTMLTextAreaElement>,
+    field: "prompt" | "negative_prompt"
+  ) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (!isGenerating) onGenerate();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      const delta = e.key === "ArrowUp" ? 0.1 : -0.1;
+      adjustPromptWeightOnTextarea(e.currentTarget, delta, (nextVal) =>
+        onChange({ [field]: nextVal })
+      );
+    }
+  };
+
+  const t2i = state as Txt2ImgState;
+  const i2i = state as Img2ImgState;
+  const loras = (boot?.loras || []).filter((l) =>
+    l.toLowerCase().includes(loraFilter.trim().toLowerCase())
+  );
+
+  const insertLoraTag = (name: string) => {
+    const tag = `<lora:${name}:${Number(loraWeight.toFixed(2))}>`;
+    const nextPrompt = `${state.prompt.trimEnd()} ${tag}`.trim();
+    onChange({ prompt: nextPrompt });
+    setOpenPop(null);
+  };
+
+  return (
+    <div
+      ref={wrapRef}
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
+          e.preventDefault();
+          setDragOver(true);
+        }
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        setDragOver(false);
+        const f = e.dataTransfer?.files?.[0];
+        if (f && f.type.startsWith("image/")) {
+          e.preventDefault();
+          onImportPngFile(f);
+        }
+      }}
+      className={`relative rounded-[22px] bg-white dark:bg-[#151821] border transition-all duration-200 px-4 pt-2.5 pb-3 ${
+        dragOver
+          ? "border-[#1a73e8] shadow-[0_8px_30px_rgba(26,115,232,0.18)]"
+          : "border-[#dce3f0] dark:border-[#283044] shadow-[0_4px_24px_rgba(37,99,235,0.06),0_1px_2px_rgba(15,23,42,0.03)] focus-within:border-[#93c5fd] dark:focus-within:border-blue-500/60 focus-within:shadow-[0_8px_30px_rgba(37,99,235,0.12)]"
+      }`}
+    >
+      {/* Top Action & Quick Parameter Bar (Fixed above auto-growing prompts so Generate never jumps) */}
+      <div className="flex flex-wrap items-center gap-1.5 pb-2.5 mb-2 border-b border-[#f0f2f6] dark:border-white/8">
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/png,image/webp,image/jpeg,image/*"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) onImportPngFile(f);
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          onClick={onLoadLastParams}
+          title={t(
+            "载入最后一张生成图片的参数（不含 Seed）",
+            "Load parameters from last generated image (excluding Seed)"
+          )}
+          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
+        >
+          <History className="w-3.5 h-3.5" />
+          <span>{t("上次参数", "Last Params")}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => fileRef.current?.click()}
+          title={t("从 PNG 读取参数", "Import parameters from PNG")}
+          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
+        >
+          <ImageUp className="w-3.5 h-3.5" />
+          <span>{t("导图", "Import PNG")}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onParseText}
+          title={t("解析参数文本", "Parse generation parameters")}
+          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span>{t("解析", "Parse")}</span>
+        </button>
+
+        {(state.prompt || state.negative_prompt) && (
+          <button
+            type="button"
+            onClick={() => onChange({ prompt: "", negative_prompt: "" })}
+            title={t("清空提示词", "Clear prompts")}
+            className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+
+        <span className="h-3.5 w-px bg-gray-200 dark:bg-white/10 mx-0.5 hidden sm:inline-block" />
+
+        <button
+          type="button"
+          onClick={() => setOpenPop((p) => (p === "size" ? null : "size"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "size"
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+          }`}
+        >
+          <span>
+            {state.width}×{state.height}
+          </span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setOpenPop((p) => (p === "sampling" ? null : "sampling"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "sampling"
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+          }`}
+        >
+          <span>
+            {state.sampler_name} · {state.steps} · CFG {state.cfg_scale}
+          </span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setOpenPop((p) => (p === "batch" ? null : "batch"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "batch" || state.batch_count > 1
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+          }`}
+        >
+          <span>×{state.batch_count}</span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setOpenPop((p) => (p === "seed" ? null : "seed"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "seed" || state.seed !== -1
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+          }`}
+        >
+          <span className="font-mono max-w-[130px] truncate">
+            {state.seed === -1 ? "Seed" : `Seed ${state.seed}`}
+          </span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
+
+        {mode === "txt2img" && (
+          <button
+            type="button"
+            onClick={() => setOpenPop((p) => (p === "hires" ? null : "hires"))}
+            className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+              t2i.enable_hr || openPop === "hires"
+                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+                : "bg-[#f4f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70"
+            }`}
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>{t2i.enable_hr ? `Hires ${t2i.hr_scale}×` : "Hires"}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setOpenPop((p) => (p === "lora" ? null : "lora"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "lora"
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70"
+          }`}
+        >
+          <span>LoRA</span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
+
+        {/* Primary Action Button sits directly in the same single flex-wrap flow */}
+        <div className="ml-auto flex-shrink-0">
+          {isGenerating ? (
+            <button
+              type="button"
+              onClick={onInterrupt}
+              title={
+                stoppingAfterCurrent
+                  ? t("再次点击立即中断当前图片", "Click again to abort current image immediately")
+                  : t(
+                      "点击后等待当前图片完成即停止；点第二下立即中断",
+                      "Click once to stop after current image; click twice to abort now"
+                    )
+              }
+              className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-white text-xs font-semibold shadow-sm transition cursor-pointer ${
+                stoppingAfterCurrent
+                  ? "bg-red-600 hover:bg-red-700 animate-pulse"
+                  : "bg-amber-500 hover:bg-amber-600 dark:bg-amber-600 dark:hover:bg-amber-500"
+              }`}
+            >
+              <Square className="w-3 h-3 fill-current" />
+              <span>
+                {stoppingAfterCurrent
+                  ? t("立即停止", "Stop Now")
+                  : t("停止", "Stop")}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onGenerate}
+              className="inline-flex items-center gap-1.5 h-8 pl-3.5 pr-3 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] dark:bg-[#3b82f6] dark:hover:bg-[#2563eb] text-white text-xs font-semibold shadow-[0_2px_8px_rgba(26,115,232,0.28)] transition cursor-pointer"
+            >
+              <span>{t("生成", "Generate")}</span>
+              <ArrowUp className="w-3.5 h-3.5 stroke-[2.4]" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Expandable Parameter Popover with Explicit Close "X" Button */}
+      {openPop && (
+        <div className="mb-2.5 p-3 rounded-2xl bg-[#f8f9fb] dark:bg-[#1b1f2b] border border-[#e5e8ef] dark:border-[#2c3345] shadow-sm text-xs">
+          <div className="flex items-center justify-between pb-2 mb-2.5 border-b border-[#eaedf3] dark:border-white/8">
+            <span className="font-semibold text-gray-700 dark:text-gray-200">
+              {popTitles[openPop]}
+            </span>
+            <button
+              type="button"
+              onClick={() => setOpenPop(null)}
+              title={t("关闭", "Close")}
+              className="w-6 h-6 rounded-lg hover:bg-gray-200/70 dark:hover:bg-white/10 flex items-center justify-center text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {openPop === "size" && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-1.5">
+                {SIZE_PRESETS.map((pr) => {
+                  const active = state.width === pr.w && state.height === pr.h;
+                  return (
+                    <button
+                      key={pr.label}
+                      type="button"
+                      onClick={() => onChange({ width: pr.w, height: pr.h })}
+                      className={`px-2.5 py-1.5 rounded-lg border text-left transition cursor-pointer ${
+                        active
+                          ? "bg-[#eef3fe] dark:bg-blue-500/20 border-[#1a73e8]/40 text-[#1967d2] dark:text-blue-300 font-semibold"
+                          : "bg-white dark:bg-[#141720] border-gray-200 dark:border-white/10 text-gray-700 dark:text-gray-300 hover:bg-gray-50"
+                      }`}
+                    >
+                      <span>{pr.label}</span>
+                      <span className="ml-1.5 text-[11px] opacity-65">{pr.tag}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => onChange({ width: state.height, height: state.width })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#141720] hover:bg-gray-50 text-gray-700 dark:text-gray-200 cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  <span>{t("宽高互换", "Swap")}</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>{t("宽度", "Width")}</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                      {state.width}px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={256}
+                    max={3072}
+                    step={8}
+                    value={state.width}
+                    onChange={(e) => onChange({ width: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>{t("高度", "Height")}</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                      {state.height}px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={256}
+                    max={3072}
+                    step={8}
+                    value={state.height}
+                    onChange={(e) => onChange({ height: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {openPop === "sampling" && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-gray-500 mb-1">{t("采样器", "Sampler")}</label>
+                  <select
+                    value={state.sampler_name}
+                    onChange={(e) => onChange({ sampler_name: e.target.value })}
+                    className="w-full h-8 px-2.5 rounded-lg bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/10 text-gray-800 dark:text-gray-100 outline-none"
+                  >
+                    {(boot?.samplers || ["DPM++ 2M"]).map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-gray-500 mb-1">{t("调度器", "Scheduler")}</label>
+                  <select
+                    value={state.scheduler}
+                    onChange={(e) => onChange({ scheduler: e.target.value })}
+                    className="w-full h-8 px-2.5 rounded-lg bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/10 text-gray-800 dark:text-gray-100 outline-none"
+                  >
+                    {(boot?.schedulers || ["Automatic", "Karras"]).map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>Steps</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+                      {state.steps}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={120}
+                    value={state.steps}
+                    onChange={(e) => onChange({ steps: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>CFG Scale</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+                      {state.cfg_scale}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={25}
+                    step={0.5}
+                    value={state.cfg_scale}
+                    onChange={(e) => onChange({ cfg_scale: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>Clip skip</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+                      {state.clip_skip}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={12}
+                    value={state.clip_skip}
+                    onChange={(e) => onChange({ clip_skip: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+              </div>
+              {mode === "img2img" && (
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>{t("重绘幅度", "Denoising")}</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+                      {i2i.denoising_strength}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={i2i.denoising_strength}
+                    onChange={(e) => onChange({ denoising_strength: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {openPop === "batch" && (
+            <BatchCountSelector
+              value={state.batch_count}
+              onChange={(n) => onChange({ batch_count: n, batch_size: 1 })}
+            />
+          )}
+
+          {openPop === "seed" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-gray-500">Seed:</span>
+              <input
+                type="number"
+                value={state.seed}
+                onChange={(e) => onChange({ seed: Number(e.target.value) })}
+                className="flex-1 min-w-[140px] h-8 px-2.5 rounded-lg bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/10 font-mono text-gray-800 dark:text-gray-100 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => onChange({ seed: -1 })}
+                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#141720] hover:bg-gray-50 text-gray-700 dark:text-gray-200 cursor-pointer"
+              >
+                <Shuffle className="w-3.5 h-3.5" />
+                <span>{t("随机 (-1)", "Random (-1)")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => lastSeed >= 0 && onChange({ seed: lastSeed })}
+                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#141720] hover:bg-gray-50 text-gray-700 dark:text-gray-200 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>
+                  {t("复用", "Reuse")} ({lastSeed >= 0 ? lastSeed : t("无", "None")})
+                </span>
+              </button>
+            </div>
+          )}
+
+          {openPop === "hires" && mode === "txt2img" && (
+            <div className="space-y-3">
+              <label className="inline-flex items-center gap-2 font-medium text-gray-800 dark:text-gray-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={t2i.enable_hr}
+                  onChange={(e) => onChange({ enable_hr: e.target.checked })}
+                  className="rounded accent-[#1a73e8]"
+                />
+                <span>{t("启用高清修复", "Enable Hires. fix")}</span>
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-gray-500 mb-1">{t("放大算法", "Upscaler")}</label>
+                  <select
+                    value={t2i.hr_upscaler}
+                    onChange={(e) => onChange({ hr_upscaler: e.target.value })}
+                    className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/10 text-gray-800 dark:text-gray-100 outline-none"
+                  >
+                    {(boot?.upscalers || ["Latent"]).map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>
+                      {t("倍率", "Scale")} ({t2i.hr_scale}×)
+                    </span>
+                    <span className="font-mono">
+                      {Math.round(t2i.width * t2i.hr_scale)}×{Math.round(t2i.height * t2i.hr_scale)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={4}
+                    step={0.05}
+                    value={t2i.hr_scale}
+                    onChange={(e) => onChange({ hr_scale: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>{t("重绘幅度", "Denoising")}</span>
+                    <span className="font-mono font-semibold">{t2i.denoising_strength}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={t2i.denoising_strength}
+                    onChange={(e) => onChange({ denoising_strength: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {openPop === "lora" && (
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={loraFilter}
+                  onChange={(e) => setLoraFilter(e.target.value)}
+                  placeholder={t("搜索 LoRA...", "Search LoRA...")}
+                  className="flex-1 h-8 px-2.5 rounded-lg bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/10 outline-none"
+                />
+                <span className="text-gray-500">
+                  {t("权重", "Weight")} {loraWeight.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min={-2}
+                  max={2}
+                  step={0.05}
+                  value={loraWeight}
+                  onChange={(e) => setLoraWeight(Number(e.target.value))}
+                  className="agy-range w-24"
+                />
+              </div>
+              <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5">
+                {loras.length === 0 ? (
+                  <span className="text-gray-400 py-1">
+                    {t("未检测到可用 LoRA 模型", "No LoRA models found")}
+                  </span>
+                ) : (
+                  loras.map((l) => (
+                    <button
+                      key={l}
+                      type="button"
+                      onClick={() => insertLoraTag(l)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/10 hover:border-[#1a73e8] text-gray-700 dark:text-gray-200 transition cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3 text-[#1a73e8]" />
+                      <span>{l}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Auto-Expanding Positive Prompt */}
+      <textarea
+        ref={posRef}
+        rows={4}
+        value={state.prompt}
+        onChange={(e) => onChange({ prompt: e.target.value })}
+        onKeyDown={(e) => handleKeyDown(e, "prompt")}
+        placeholder={t("正向提示词...", "Positive prompt...")}
+        className="w-full min-h-[104px] max-h-[440px] overflow-y-auto bg-transparent resize-none border-0 outline-none text-[14.5px] leading-relaxed text-[#111827] dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500"
+      />
+
+      {/* Auto-Expanding Negative Prompt */}
+      <div className="border-t border-dashed border-[#eef0f4] dark:border-white/8 pt-2 mt-1.5">
+        <textarea
+          ref={negRef}
+          rows={2}
+          value={state.negative_prompt}
+          onChange={(e) => onChange({ negative_prompt: e.target.value })}
+          onKeyDown={(e) => handleKeyDown(e, "negative_prompt")}
+          placeholder={t("反向提示词...", "Negative prompt...")}
+          className="w-full min-h-[60px] max-h-[260px] overflow-y-auto bg-transparent resize-none border-0 outline-none text-[13px] leading-relaxed text-gray-600 dark:text-gray-300 placeholder:text-gray-400 dark:placeholder:text-gray-500"
+        />
+      </div>
+    </div>
+  );
+};

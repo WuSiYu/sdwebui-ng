@@ -1,0 +1,1647 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowUpRight,
+  Check,
+  Copy,
+  Cpu,
+  FileSearch,
+  Image as ImageIcon,
+  Languages,
+  LayoutGrid,
+  Maximize2,
+  Menu,
+  Moon,
+  Paintbrush,
+  PanelLeft,
+  PanelRight,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Upload,
+  X,
+  Zap,
+} from "lucide-react";
+import { studioApi } from "./api";
+import { useI18n } from "./i18n";
+import { Composer } from "./components/Composer";
+import { GalleryView } from "./components/GalleryView";
+import { InpaintCanvas } from "./components/InpaintCanvas";
+import { Lightbox } from "./components/Lightbox";
+import { OutputStage, type StageSlot } from "./components/OutputStage";
+import { ParamsPanel } from "./components/ParamsPanel";
+import { SettingsView } from "./components/SettingsView";
+import type {
+  BootstrapData,
+  GalleryItem,
+  GeneratedItem,
+  Img2ImgState,
+  ProgressState,
+  TabId,
+  Txt2ImgState,
+} from "./types";
+import {
+  applyParsedToImg2Img,
+  applyParsedToTxt2Img,
+  extractPngTextParameters,
+  fileToDataUrl,
+} from "./utils/prompt";
+
+const NAV_SPECS: { id: TabId; zh: string; en: string; Icon: React.FC<any> }[] = [
+  { id: "txt2img", zh: "文生图", en: "txt2img", Icon: Sparkles },
+  { id: "img2img", zh: "图生图 · 重绘", en: "img2img · Inpaint", Icon: Paintbrush },
+  { id: "gallery", zh: "图库", en: "Gallery", Icon: LayoutGrid },
+  { id: "upscale", zh: "超分放大", en: "Upscale", Icon: Maximize2 },
+  { id: "inspector", zh: "图片信息", en: "PNG Info", Icon: FileSearch },
+  { id: "settings", zh: "设置", en: "Settings", Icon: SlidersHorizontal },
+];
+
+export const App: React.FC = () => {
+  const { lang, toggleLang, t } = useI18n();
+  const navItems = NAV_SPECS.map((n) => ({
+    id: n.id,
+    label: t(n.zh, n.en),
+    Icon: n.Icon,
+  }));
+  // Theme (Default Antigravity Daylight Light Mode!)
+  const [dark, setDark] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("sdng-agy-theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark);
+    document.body.classList.toggle("dark", dark);
+    try {
+      window.localStorage.setItem("sdng-agy-theme", dark ? "dark" : "light");
+    } catch {
+      // ignore
+    }
+  }, [dark]);
+
+  const [tab, setTab] = useState<TabId>("txt2img");
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      const v = window.localStorage.getItem("sdng-sidebar-open");
+      return v === null ? true : v === "1";
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("sdng-sidebar-open", sidebarOpen ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, [sidebarOpen]);
+
+  const [stageCompact, setStageCompact] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("sdng-stage-compact") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleStageCompact = useCallback(() => {
+    setStageCompact((v) => {
+      const next = !v;
+      try {
+        window.localStorage.setItem("sdng-stage-compact", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [paramsDrawerOpen, setParamsDrawerOpen] = useState<boolean>(() => {
+    try {
+      const v = window.localStorage.getItem("sdng-params-drawer");
+      return v === null ? true : v === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [mobileParamsOpen, setMobileParamsOpen] = useState(false);
+
+  const toggleParamsDrawer = () => {
+    if (window.innerWidth < 1280) {
+      setMobileParamsOpen((v) => !v);
+    } else {
+      setParamsDrawerOpen((v) => {
+        const next = !v;
+        try {
+          window.localStorage.setItem("sdng-params-drawer", next ? "1" : "0");
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    }
+  };
+
+  const [boot, setBoot] = useState<BootstrapData | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  // Lightbox State (source-linked + live index sync back to parent stage/gallery!)
+  const [lightbox, setLightbox] = useState<{
+    source: "txt2img" | "img2img" | "static";
+    urls: string[];
+    index: number;
+    onIndexChange?: (idx: number) => void;
+  } | null>(null);
+
+  // Generation & Live Multi-Image Stream State
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [stoppingAfterCurrent, setStoppingAfterCurrent] = useState(false);
+  const [genTarget, setGenTarget] = useState<"txt2img" | "img2img" | null>(null);
+  const [progress, setProgress] = useState<ProgressState | null>(null);
+  const activeGenTargetRef = useRef<"txt2img" | "img2img" | null>(null);
+  const streamedCountRef = useRef<number>(0);
+  const activeJobIdRef = useRef<number>(-1);
+
+  // txt2img State
+  const [t2i, setT2i] = useState<Txt2ImgState>({
+    prompt: "",
+    negative_prompt: "",
+    steps: 25,
+    sampler_name: "DPM++ 2M",
+    scheduler: "Automatic",
+    cfg_scale: 8.0,
+    seed: -1,
+    subseed: -1,
+    subseed_strength: 0.0,
+    width: 1024,
+    height: 1536,
+    batch_count: 1,
+    batch_size: 1,
+    clip_skip: 2,
+    enable_hr: false,
+    hr_scale: 2.0,
+    hr_upscaler: "SwinIR_4x.v2",
+    hr_second_pass_steps: 0,
+    hr_resize_x: 0,
+    hr_resize_y: 0,
+    denoising_strength: 0.5,
+  });
+  const [t2iOutputs, setT2iOutputs] = useState<GeneratedItem[]>([]);
+  const [t2iSelSlot, setT2iSelSlot] = useState<StageSlot>(0);
+  const [t2iTelemetry, setT2iTelemetry] = useState("");
+  const [t2iLastSeed, setT2iLastSeed] = useState(-1);
+
+  // img2img / Inpaint State
+  const [i2i, setI2i] = useState<Img2ImgState>({
+    mode: "img2img",
+    maskSourceMode: "sketch",
+    init_image: null,
+    init_path: null,
+    mask_image: null,
+    mask_blur: 4,
+    inpaint_mask_invert: false,
+    inpainting_fill: 1,
+    inpaint_full_res: true,
+    inpaint_full_res_padding: 64,
+    resize_mode: 0,
+    prompt: "",
+    negative_prompt: "",
+    steps: 20,
+    sampler_name: "DPM++ 2M",
+    scheduler: "Karras",
+    cfg_scale: 7.0,
+    denoising_strength: 0.75,
+    seed: -1,
+    subseed: -1,
+    subseed_strength: 0.0,
+    width: 1024,
+    height: 1536,
+    batch_count: 1,
+    batch_size: 1,
+    clip_skip: 2,
+  });
+  const [i2iPreviewUrl, setI2iPreviewUrl] = useState<string | null>(null);
+  const [i2iNaturalSize, setI2iNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [i2iOutputs, setI2iOutputs] = useState<GeneratedItem[]>([]);
+  const [i2iSelSlot, setI2iSelSlot] = useState<StageSlot>(0);
+  const [i2iTelemetry, setI2iTelemetry] = useState("");
+  const [i2iLastSeed, setI2iLastSeed] = useState(-1);
+
+  // Upscale (Extras) State — Default SwinIR v2 (SwinIR_4x.v2) @ 2.0x
+  const [extSrcUrl, setExtSrcUrl] = useState<string | null>(null);
+  const [extSrcData, setExtSrcData] = useState<{ dataUrl?: string; path?: string }>({});
+  const [extScale, setExtScale] = useState(2.0);
+  const [extUp1, setExtUp1] = useState("SwinIR_4x.v2");
+  const [extUp2, setExtUp2] = useState("None");
+  const [extUp2Vis, setExtUp2Vis] = useState(0.0);
+  const [extOut, setExtOut] = useState<{
+    url: string;
+    info: string;
+  } | null>(null);
+  const [extBusy, setExtBusy] = useState(false);
+
+  // PNG Inspector State
+  const [inspImgUrl, setInspImgUrl] = useState<string | null>(null);
+  const [inspRaw, setInspRaw] = useState("");
+  const [inspParsed, setInspParsed] = useState<Record<string, any>>({});
+  const [inspCopied, setInspCopied] = useState(false);
+
+  // Initial Bootstrap
+  useEffect(() => {
+    studioApi
+      .bootstrap()
+      .then((data) => {
+        setBoot(data);
+        if (typeof data.options?.CLIP_stop_at_last_layers === "number") {
+          const cs = data.options.CLIP_stop_at_last_layers;
+          setT2i((p) => ({ ...p, clip_skip: cs }));
+          setI2i((p) => ({ ...p, clip_skip: cs }));
+        }
+        if (data.pixel_upscalers?.length) {
+          const pref = data.pixel_upscalers.includes("SwinIR_4x.v2")
+            ? "SwinIR_4x.v2"
+            : data.pixel_upscalers[0];
+          setExtUp1(pref);
+          setT2i((p) => ({
+            ...p,
+            hr_upscaler: data.upscalers.includes("SwinIR_4x.v2") ? "SwinIR_4x.v2" : p.hr_upscaler,
+          }));
+        }
+      })
+      .catch((err) =>
+        showToast(`${t("连接后端失败", "Backend connection failed")}: ${err.message}`)
+      );
+  }, [showToast, t]);
+
+  // Poll Progress & Stream Completed Batch Images ONLY while generating (0% idle polling, non-preemptive!)
+  useEffect(() => {
+    if (!isGenerating) {
+      setProgress(null);
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const since = streamedCountRef.current;
+        const pr = await studioApi.progress(since, false);
+        if (cancelled) return;
+        setProgress(pr);
+        if (pr.stop_after_current) {
+          setStoppingAfterCurrent(true);
+        }
+
+        if (pr.busy) {
+          if (activeJobIdRef.current !== pr.job_id) {
+            activeJobIdRef.current = pr.job_id;
+            streamedCountRef.current = 0;
+            if (since > 0) return;
+          }
+          if (
+            pr.new_items &&
+            pr.new_items.length > 0 &&
+            pr.completed_images > streamedCountRef.current
+          ) {
+            streamedCountRef.current = pr.completed_images;
+            const target = activeGenTargetRef.current;
+            if (target === "txt2img") {
+              // Append newly finished images WITHOUT altering t2iSelSlot ("live" stays "live", number stays number!)
+              setT2iOutputs((prev) => [...prev.slice(0, since), ...pr.new_items]);
+              if (since === 0 && pr.new_items[0]) {
+                setT2iLastSeed(pr.new_items[0].seed);
+              }
+            } else if (target === "img2img") {
+              // Append newly finished images WITHOUT altering i2iSelSlot ("live" stays "live", number stays number!)
+              setI2iOutputs((prev) => [...prev.slice(0, since), ...pr.new_items]);
+              if (since === 0 && pr.new_items[0]) {
+                setI2iLastSeed(pr.new_items[0].seed);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(pollOnce, 220);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isGenerating]);
+
+  // Handlers: Generation
+  const runTxt2Img = async () => {
+    if (isGenerating) return;
+    activeGenTargetRef.current = "txt2img";
+    streamedCountRef.current = 0;
+    activeJobIdRef.current = -1;
+    setGenTarget("txt2img");
+    setT2iOutputs([]);
+    setT2iSelSlot("live");
+    setT2iTelemetry("");
+    setStoppingAfterCurrent(false);
+    setIsGenerating(true);
+    try {
+      const res = await studioApi.txt2img({ ...t2i, batch_size: 1 });
+      setT2iOutputs(res.items);
+      // If user remained on "live", settle onto the final finished image; if viewing an earlier image, keep it!
+      setT2iSelSlot((prev) =>
+        prev === "live"
+          ? Math.max(0, res.items.length - 1)
+          : Math.min(prev, Math.max(0, res.items.length - 1))
+      );
+      if (res.items[0]) setT2iLastSeed(res.items[0].seed);
+      setBoot((prev) => (prev ? { ...prev, status: res.status } : prev));
+      const unetMs = res.timings_ms?.unet_ms || 0;
+      const stepsDone = res.done_steps || t2i.steps * Math.max(1, res.items.length);
+      const its = unetMs > 0 ? (stepsDone / (unetMs / 1000)).toFixed(1) : "-";
+      setT2iTelemetry(
+        `${res.elapsed_sec.toFixed(2)}s (${res.items.length}${t("张", " img")}) · UNet ${Math.round(unetMs)}ms (${its} it/s) · VAE ${Math.round(
+          res.timings_ms?.vae_and_dma_ms || 0
+        )}ms · Seed ${res.items[0]?.seed ?? t2i.seed}`
+      );
+    } catch (err: any) {
+      showToast(err?.message || t("生成出错", "Generation failed"));
+    } finally {
+      activeGenTargetRef.current = null;
+      setGenTarget(null);
+      setStoppingAfterCurrent(false);
+      setIsGenerating(false);
+    }
+  };
+
+  const runImg2Img = async () => {
+    if (isGenerating) return;
+    if (!i2i.init_image && !i2i.init_path) {
+      showToast(t("请先上传或载入原图", "Load a source image first"));
+      return;
+    }
+    activeGenTargetRef.current = "img2img";
+    streamedCountRef.current = 0;
+    activeJobIdRef.current = -1;
+    setGenTarget("img2img");
+    setI2iOutputs([]);
+    setI2iSelSlot("live");
+    setI2iTelemetry("");
+    setStoppingAfterCurrent(false);
+    setIsGenerating(true);
+    try {
+      const res = await studioApi.img2img({ ...i2i, batch_size: 1 });
+      setI2iOutputs(res.items);
+      setI2iSelSlot((prev) =>
+        prev === "live"
+          ? Math.max(0, res.items.length - 1)
+          : Math.min(prev, Math.max(0, res.items.length - 1))
+      );
+      if (res.items[0]) setI2iLastSeed(res.items[0].seed);
+      setBoot((prev) => (prev ? { ...prev, status: res.status } : prev));
+      setI2iTelemetry(
+        `${i2i.mode === "inpaint" ? "Inpaint" : "img2img"} · ${res.elapsed_sec.toFixed(
+          2
+        )}s (${res.items.length}${t("张", " img")}) · Seed ${res.items[0]?.seed ?? i2i.seed}`
+      );
+    } catch (err: any) {
+      showToast(err?.message || t("重绘出错", "Generation failed"));
+    } finally {
+      activeGenTargetRef.current = null;
+      setGenTarget(null);
+      setStoppingAfterCurrent(false);
+      setIsGenerating(false);
+    }
+  };
+
+  const handleInterrupt = async () => {
+    try {
+      const res = await studioApi.interrupt();
+      if (res.status === "stop_after_current") {
+        setStoppingAfterCurrent(true);
+        showToast(
+          t(
+            "将在当前图片完成后停止（再点一次立即中断）",
+            "Stopping after current image finishes (click again to abort now)"
+          )
+        );
+      } else {
+        setStoppingAfterCurrent(true);
+        showToast(
+          t(
+            "已立即中断生成，正在保存已完成图片...",
+            "Aborted immediately, saving completed images..."
+          )
+        );
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  // Unified PNG File Parameter Import (Local <1ms binary reader + server fallback)
+  const importPngParams = async (file: File, target: "txt2img" | "img2img") => {
+    try {
+      const buf = await file.arrayBuffer();
+      const rawText = extractPngTextParameters(buf);
+      let parsed: Record<string, any> = {};
+      let found = false;
+
+      if (rawText.trim()) {
+        const res = await studioApi.parseParams(rawText);
+        found = res.found;
+        parsed = res.parsed;
+      } else {
+        const dataUrl = await fileToDataUrl(file);
+        const res = await studioApi.inspectPng(dataUrl);
+        found = res.found;
+        parsed = res.parsed;
+      }
+
+      if (!found) {
+        showToast(
+          t(
+            "该图片中未检出 A1111 生成参数元数据",
+            "No A1111 generation metadata found in this image"
+          )
+        );
+        return;
+      }
+
+      if (target === "txt2img") {
+        setT2i((prev) => applyParsedToTxt2Img(parsed, prev, boot));
+      } else {
+        setI2i((prev) => applyParsedToImg2Img(parsed, prev, boot));
+      }
+      showToast(
+        t(
+          `已从 ${file.name} 导入全部生成参数与 Seed`,
+          `Imported parameters and Seed from ${file.name}`
+        )
+      );
+    } catch (err: any) {
+      showToast(err?.message || t("读取图片参数失败", "Failed to read image metadata"));
+    }
+  };
+
+  // Load Last Generated Image Parameters from Server / Disk (Excluding Seed)
+  const loadLastGeneratedParams = async (target: "txt2img" | "img2img") => {
+    try {
+      const res = await studioApi.lastParams();
+      if (!res.found) {
+        showToast(t("暂未找到历史生成记录", "No historical generation found"));
+        return;
+      }
+      if (target === "txt2img") {
+        setT2i((prev) => applyParsedToTxt2Img(res.parsed, prev, boot, { includeSeed: false }));
+      } else {
+        setI2i((prev) => applyParsedToImg2Img(res.parsed, prev, boot, { includeSeed: false }));
+      }
+      showToast(
+        res.filename
+          ? t(
+              `已载入 ${res.filename} 的生成参数（不含 Seed）`,
+              `Loaded parameters from ${res.filename} (excluding Seed)`
+            )
+          : t("已载入上次生成参数（不含 Seed）", "Loaded last parameters (excluding Seed)")
+      );
+    } catch (err: any) {
+      showToast(err?.message || t("载入上次参数失败", "Failed to load last parameters"));
+    }
+  };
+
+  // Unified Multi-line Text / Clipboard Parameter Parser
+  const parsePromptOrClipboard = async (target: "txt2img" | "img2img") => {
+    const currentPrompt = target === "txt2img" ? t2i.prompt : i2i.prompt;
+    try {
+      let res = await studioApi.parseParams(currentPrompt);
+      if (!res.found && navigator.clipboard?.readText) {
+        try {
+          const clip = await navigator.clipboard.readText();
+          if (clip?.trim()) {
+            const clipRes = await studioApi.parseParams(clip);
+            if (clipRes.found) res = clipRes;
+          }
+        } catch {
+          // clipboard permission denied
+        }
+      }
+      if (!res.found) {
+        showToast(
+          t(
+            "未检测到生成参数文本（如 Steps: / Seed:）",
+            "No generation parameter text detected (e.g. Steps: / Seed:)"
+          )
+        );
+        return;
+      }
+      if (target === "txt2img") {
+        setT2i((prev) => applyParsedToTxt2Img(res.parsed, prev, boot));
+      } else {
+        setI2i((prev) => applyParsedToImg2Img(res.parsed, prev, boot));
+      }
+      showToast(t("已解析并回填全部生成参数", "Parsed and applied generation parameters"));
+    } catch (err: any) {
+      showToast(err?.message || t("解析参数失败", "Failed to parse parameters"));
+    }
+  };
+
+  // Cross-Workspace Image Routing Helpers
+  const loadIntoImg2Img = async (
+    src: { url: string; path?: string; infotext?: string },
+    targetMode: "img2img" | "inpaint"
+  ) => {
+    let parsed: Record<string, any> = {};
+    if (src.infotext) {
+      try {
+        const r = await studioApi.parseParams(src.infotext);
+        if (r.found) parsed = r.parsed;
+      } catch {
+        // ignore
+      }
+    }
+    setI2iPreviewUrl(src.url);
+    const im = new Image();
+    im.onload = () => setI2iNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
+    im.src = src.url;
+
+    setI2i((prev) => {
+      const base = Object.keys(parsed).length ? applyParsedToImg2Img(parsed, prev, boot) : prev;
+      return {
+        ...base,
+        mode: targetMode,
+        maskSourceMode: "sketch",
+        init_path: src.path || null,
+        init_image: src.path ? null : src.url,
+        mask_image: null,
+      };
+    });
+    setTab("img2img");
+  };
+
+  const loadIntoUpscale = (src: { url: string; path?: string }) => {
+    setExtSrcUrl(src.url);
+    setExtSrcData(src.path ? { path: src.path } : { dataUrl: src.url });
+    setTab("upscale");
+  };
+
+  const sendGalleryToTxt2Img = (item: GalleryItem) => {
+    if (item.parsed && Object.keys(item.parsed).length > 0) {
+      setT2i((prev) => applyParsedToTxt2Img(item.parsed, prev, boot));
+      showToast(t("已将图片全部参数与 Seed 填入文生图", "Applied parameters and Seed to txt2img"));
+    } else if (item.infotext) {
+      setT2i((prev) => ({ ...prev, prompt: item.infotext }));
+    }
+    setTab("txt2img");
+  };
+
+  // Model / VAE / Preset Switchers
+  const handleCheckpointChange = async (ckpt: string) => {
+    showToast(t(`正在切换模型 ${ckpt} ...`, `Loading checkpoint ${ckpt} ...`));
+    try {
+      const res = await studioApi.updateOptions({ sd_model_checkpoint: ckpt });
+      setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+      showToast(t(`已载入 ${res.status.model_name}`, `Loaded ${res.status.model_name}`));
+    } catch (err: any) {
+      showToast(err?.message || t("切换模型失败", "Failed to switch checkpoint"));
+    }
+  };
+
+  const handleVaeChange = async (vae: string) => {
+    try {
+      const res = await studioApi.updateOptions({ sd_vae: vae });
+      setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+      showToast(t(`VAE 已切换为 ${vae}`, `VAE switched to ${vae}`));
+    } catch (err: any) {
+      showToast(err?.message || t("切换 VAE 失败", "Failed to switch VAE"));
+    }
+  };
+
+  const handlePresetChange = async (presetId: string) => {
+    try {
+      const res = await studioApi.setPreset(presetId);
+      setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+      const label = boot?.presets.find((x) => x.id === presetId)?.label || presetId;
+      showToast(t(`加速档位已切换至 ${label}`, `Preset switched to ${label}`));
+    } catch (err: any) {
+      showToast(err?.message || t("切换加速档位失败", "Failed to switch preset"));
+    }
+  };
+
+  const handleRefreshModels = async () => {
+    try {
+      const res = await studioApi.refresh();
+      setBoot((p) =>
+        p
+          ? {
+              ...p,
+              checkpoints: res.checkpoints,
+              vaes: res.vaes,
+              loras: res.loras,
+              status: res.status,
+            }
+          : p
+      );
+      showToast(t("模型与 LoRA 列表已刷新", "Refreshed models and LoRAs"));
+    } catch (err: any) {
+      showToast(err?.message || t("刷新失败", "Refresh failed"));
+    }
+  };
+
+  const activeNav = navItems.find((n) => n.id === tab) || navItems[0];
+  const showRightParams = tab === "txt2img" || tab === "img2img";
+
+  const renderSidebarContent = (onItemClick?: () => void) => (
+    <div className="h-full flex flex-col justify-between p-3 select-none">
+      <div className="space-y-5">
+        {/* Brand Row */}
+        <div className="flex items-center justify-between px-1.5 pt-0.5">
+          <div className="flex items-center gap-2">
+            <div className="w-6 h-6 rounded-lg bg-[#eef3fe] dark:bg-blue-500/20 flex items-center justify-center text-[#1a73e8] dark:text-blue-400">
+              <Sparkles className="w-3.5 h-3.5" />
+            </div>
+            <span className="text-[13.5px] font-semibold tracking-tight text-gray-900 dark:text-white">
+              sdwebui-ng
+            </span>
+          </div>
+          {onItemClick ? (
+            <button
+              type="button"
+              onClick={onItemClick}
+              className="w-7 h-7 rounded-lg hover:bg-gray-200/60 dark:hover:bg-white/10 flex items-center justify-center text-gray-500"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              title={t("收起侧边栏", "Collapse sidebar")}
+              className="w-7 h-7 rounded-lg hover:bg-gray-200/60 dark:hover:bg-white/10 flex items-center justify-center text-gray-500 cursor-pointer"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        {/* Navigation Links */}
+        <nav className="space-y-0.5">
+          {navItems.map(({ id, label, Icon }) => {
+            const active = tab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setTab(id);
+                  onItemClick?.();
+                }}
+                className={`w-full flex items-center gap-2.5 h-9 px-2.5 rounded-xl text-[13px] transition ${
+                  active
+                    ? "bg-[#e8eaed] dark:bg-white/10 text-gray-900 dark:text-white font-semibold"
+                    : "text-gray-600 dark:text-gray-400 hover:bg-gray-200/50 dark:hover:bg-white/6 hover:text-gray-900 dark:hover:text-gray-100 font-medium"
+                }`}
+              >
+                <Icon className="w-4 h-4 flex-shrink-0" />
+                <span className="truncate">{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Model & Engine Profile Stack */}
+        <div className="pt-3 border-t border-[#e6e8ee] dark:border-white/8 space-y-3 px-1">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+            <span>Models & Engine</span>
+            <button
+              type="button"
+              onClick={handleRefreshModels}
+              title={t("刷新模型列表", "Refresh models")}
+              className="p-1 rounded hover:bg-gray-200/60 dark:hover:bg-white/10 text-gray-500 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] text-gray-500 dark:text-gray-400">
+              SDXL Checkpoint
+            </label>
+            <select
+              value={boot?.status.checkpoint || ""}
+              onChange={(e) => handleCheckpointChange(e.target.value)}
+              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none truncate"
+            >
+              {(boot?.checkpoints || []).map((ck) => (
+                <option key={ck} value={ck}>
+                  {ck}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] text-gray-500 dark:text-gray-400">SD VAE</label>
+            <select
+              value={boot?.status.vae || "Automatic"}
+              onChange={(e) => handleVaeChange(e.target.value)}
+              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none"
+            >
+              {(boot?.vaes || ["Automatic", "None"]).map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400">
+              <Zap className="w-3 h-3 text-[#1a73e8]" />
+              <span>{t("加速档位", "Engine Preset")}</span>
+            </label>
+            <select
+              value={boot?.status.preset_id || "exact_fast"}
+              onChange={(e) => handlePresetChange(e.target.value)}
+              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs font-medium text-gray-800 dark:text-gray-100 outline-none"
+            >
+              {(boot?.presets || []).map((pr) => (
+                <option key={pr.id} value={pr.id}>
+                  {pr.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[10.5px] text-gray-400 leading-snug pt-0.5">
+              {boot?.presets.find((p) => p.id === boot.status.preset_id)?.subtitle}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Sidebar Bottom GPU Telemetry & Theme Toggle */}
+      <div className="pt-3 border-t border-[#e6e8ee] dark:border-white/8 space-y-2 px-1">
+        {boot?.status && (
+          <div className="rounded-xl bg-white dark:bg-[#181c26] border border-[#e6e8ee] dark:border-white/8 p-2.5 text-[11px] space-y-1">
+            <div className="flex items-center justify-between font-medium text-gray-700 dark:text-gray-200">
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <Cpu className="w-3.5 h-3.5 text-[#1a73e8]" />
+                <span className="truncate">{boot.status.gpu_name.replace("NVIDIA GeForce ", "")}</span>
+              </span>
+              <span className="font-mono text-[10.5px] text-gray-500">
+                {boot.status.vram_allocated_gb}G
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {boot.status.engine_flags.map((fl) => (
+                <span
+                  key={fl}
+                  className="px-1.5 py-0.2 rounded bg-[#eef3fe] dark:bg-blue-500/15 text-[10px] font-mono text-[#1967d2] dark:text-blue-300"
+                >
+                  {fl}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-1">
+          <button
+            type="button"
+            onClick={toggleLang}
+            className="w-full flex items-center justify-between h-8 px-2.5 rounded-xl hover:bg-gray-200/50 dark:hover:bg-white/8 text-xs font-medium text-gray-600 dark:text-gray-300 transition cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Languages className="w-3.5 h-3.5" />
+              <span>{t("界面语言", "Language")}</span>
+            </span>
+            <span className="text-[11px] font-mono text-gray-400">
+              {lang === "en" ? "English" : "中文"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDark((d) => !d)}
+            className="w-full flex items-center justify-between h-8 px-2.5 rounded-xl hover:bg-gray-200/50 dark:hover:bg-white/8 text-xs font-medium text-gray-600 dark:text-gray-300 transition cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2">
+              {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              <span>
+                {dark
+                  ? t("切换浅色模式", "Light Mode")
+                  : t("切换深色模式", "Dark Mode")}
+              </span>
+            </span>
+            <span className="text-[11px] font-mono text-gray-400">{dark ? "Dark" : "Light"}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-dvh w-screen overflow-hidden flex bg-white dark:bg-[#0e1015] text-[#111827] dark:text-gray-100">
+      {/* Floating Toast */}
+      {toast && (
+        <div className="fixed top-3.5 left-1/2 -translate-x-1/2 z-[110] rounded-full bg-gray-900/92 dark:bg-white/95 text-white dark:text-gray-900 px-4 py-1.5 text-xs font-medium shadow-lg backdrop-blur-md pointer-events-none">
+          {toast}
+        </div>
+      )}
+
+      {/* Full-Screen Pinch-Zoom Lightbox (live-updates URL list & syncs flipped index back to stage/gallery!) */}
+      {lightbox && (
+        <Lightbox
+          urls={
+            lightbox.source === "txt2img" && t2iOutputs.length > 0
+              ? t2iOutputs.map((x) => x.url)
+              : lightbox.source === "img2img" && i2iOutputs.length > 0
+              ? i2iOutputs.map((x) => x.url)
+              : lightbox.urls
+          }
+          initialIndex={lightbox.index}
+          onIndexChange={lightbox.onIndexChange}
+          onClose={() => setLightbox(null)}
+        />
+      )}
+
+      {/* Desktop / Tablet Left Sidebar: Full 232px Panel OR 52px Single-Icon Quick-Switch Rail */}
+      {sidebarOpen ? (
+        <aside className="hidden sm:block w-[232px] flex-shrink-0 bg-[#f8f9fa] dark:bg-[#12151c] border-r border-[#eaecef] dark:border-[#202430]">
+          {renderSidebarContent()}
+        </aside>
+      ) : (
+        <aside className="hidden sm:flex w-[52px] flex-shrink-0 bg-[#f8f9fa] dark:bg-[#12151c] border-r border-[#eaecef] dark:border-[#202430] flex-col items-center justify-between py-2.5 select-none z-30">
+          <div className="flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              title={t("展开侧边栏", "Expand sidebar")}
+              className="w-9 h-9 rounded-xl hover:bg-gray-200/60 dark:hover:bg-white/10 flex items-center justify-center text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition mb-1 cursor-pointer"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+
+            <div className="w-5 h-px bg-[#e5e7eb] dark:bg-white/10 mb-0.5" />
+
+            {navItems.map(({ id, label, Icon }) => {
+              const active = tab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  title={label}
+                  className={`group relative w-9 h-9 rounded-xl flex items-center justify-center transition ${
+                    active
+                      ? "bg-[#e8eaed] dark:bg-white/12 text-[#1a73e8] dark:text-blue-400 shadow-2xs"
+                      : "text-gray-500 dark:text-gray-400 hover:bg-gray-200/55 dark:hover:bg-white/8 hover:text-gray-900 dark:hover:text-gray-100"
+                  }`}
+                >
+                  <Icon className="w-[17px] h-[17px]" />
+                  <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-12 px-2.5 py-1 rounded-lg bg-gray-900 dark:bg-white text-white dark:text-gray-900 text-[11.5px] font-medium whitespace-nowrap shadow-md z-50">
+                    {label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleLang}
+              title={t("切换为英文 (EN)", "Switch to 中文")}
+              className="w-9 h-9 rounded-xl hover:bg-gray-200/55 dark:hover:bg-white/8 flex items-center justify-center text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition cursor-pointer"
+            >
+              <Languages className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              title={dark ? t("切换浅色模式", "Light Mode") : t("切换深色模式", "Dark Mode")}
+              className="w-9 h-9 rounded-xl hover:bg-gray-200/55 dark:hover:bg-white/8 flex items-center justify-center text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white transition cursor-pointer"
+            >
+              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Mobile (<640px) Slide-Over Sidebar */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 sm:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/40 backdrop-blur-2xs"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative z-10 w-[264px] max-w-[82vw] h-full bg-[#f8f9fa] dark:bg-[#12151c] border-r border-[#eaecef] dark:border-[#202430] shadow-2xl">
+            {renderSidebarContent(() => setMobileMenuOpen(false))}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col h-full">
+        {/* Top Antigravity Breadcrumb Header */}
+        <header className="h-11 flex-shrink-0 px-3 sm:px-4 border-b border-[#efefef] dark:border-[#1e222d] flex items-center justify-between gap-2 bg-white/90 dark:bg-[#0e1015]/90 backdrop-blur-md">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="sm:hidden w-8 h-8 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-600 dark:text-gray-300"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+
+            <div className="flex items-center gap-1.5 text-[13px] min-w-0">
+              <span className="text-gray-400 dark:text-gray-500 hidden sm:inline">
+                sdwebui-ng
+              </span>
+              <span className="text-gray-300 dark:text-gray-600 hidden sm:inline">/</span>
+              <span className="font-semibold text-gray-900 dark:text-white truncate">
+                {activeNav.label}
+              </span>
+            </div>
+
+            {boot?.status && (
+              <span className="hidden md:inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded-md bg-[#eef3fe] dark:bg-blue-500/15 text-[11px] font-mono text-[#1967d2] dark:text-blue-300 truncate max-w-[300px]">
+                {boot.status.model_name}
+                {boot.status.shorthash ? ` [${boot.status.shorthash}]` : ""}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleLang}
+              className="sm:hidden h-8 px-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-xs font-mono text-gray-600 dark:text-gray-300"
+              title={t("切换语言", "Switch language")}
+            >
+              {lang === "en" ? "中文" : "EN"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              className="sm:hidden w-8 h-8 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-600 dark:text-gray-300"
+              title={t("切换深浅色", "Toggle theme")}
+            >
+              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            {showRightParams && (
+              <button
+                type="button"
+                onClick={toggleParamsDrawer}
+                className={`inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                  paramsDrawerOpen
+                    ? "border-[#dce3f0] dark:border-blue-500/30 bg-[#f4f7fd] dark:bg-blue-500/12 text-[#1967d2] dark:text-blue-300"
+                    : "border-gray-200 dark:border-white/10 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/8"
+                }`}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+                <span>{t("参数栏", "Parameters")}</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Workspace Body + Optional Right Pinned Parameter Drawer */}
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          {/* Primary Scrollable Workspace */}
+          <main
+            className={`flex-1 min-w-0 h-full ${
+              tab === "gallery" ? "overflow-hidden p-2.5 sm:p-4" : "overflow-y-auto p-2.5 sm:p-4"
+            }`}
+          >
+            {/* ==================== TAB 1: 文生图 ==================== */}
+            {tab === "txt2img" && (
+              <div className="max-w-5xl mx-auto space-y-3 pb-8">
+                <OutputStage
+                  items={t2iOutputs}
+                  selectedSlot={t2iSelSlot}
+                  onSelectSlot={setT2iSelSlot}
+                  progress={genTarget === "txt2img" ? progress : null}
+                  isGenerating={isGenerating && genTarget === "txt2img"}
+                  compactHeight={stageCompact}
+                  onToggleCompactHeight={toggleStageCompact}
+                  telemetryText={t2iTelemetry}
+                  onOpenLightbox={(urls, index) =>
+                    setLightbox({
+                      source: "txt2img",
+                      urls,
+                      index,
+                      onIndexChange: (idx) => setT2iSelSlot(idx),
+                    })
+                  }
+                  onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}
+                  onSendToInpaint={(it) => loadIntoImg2Img(it, "inpaint")}
+                  onSendToUpscale={(it) => loadIntoUpscale(it)}
+                  onFavorite={async (it) => {
+                    if (!it.path) return;
+                    const r = await studioApi.favoriteImage(it.path);
+                    showToast(r.message);
+                  }}
+                />
+
+                <Composer
+                  mode="txt2img"
+                  state={t2i}
+                  onChange={(patch) => setT2i((p) => ({ ...p, ...patch }))}
+                  boot={boot}
+                  lastSeed={t2iLastSeed}
+                  isGenerating={isGenerating}
+                  stoppingAfterCurrent={stoppingAfterCurrent}
+                  onGenerate={runTxt2Img}
+                  onInterrupt={handleInterrupt}
+                  onImportPngFile={(f) => importPngParams(f, "txt2img")}
+                  onParseText={() => parsePromptOrClipboard("txt2img")}
+                  onLoadLastParams={() => loadLastGeneratedParams("txt2img")}
+                />
+              </div>
+            )}
+
+            {/* ==================== TAB 2: 图生图 · 局部重绘 ==================== */}
+            {tab === "img2img" && (
+              <div className="max-w-6xl mx-auto space-y-3.5 pb-8">
+                {/* Mode Segmented Pill Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-xl bg-[#f2f4f7] dark:bg-[#171a23] p-1 border border-[#e6e8ee] dark:border-white/8">
+                    {(
+                      [
+                        ["img2img", "sketch", t("图生图", "img2img")],
+                        ["inpaint", "sketch", t("局部重绘", "Inpaint")],
+                        ["inpaint", "upload", t("上传蒙版", "Upload Mask")],
+                      ] as const
+                    ).map(([m, mSrc, label]) => {
+                      const active = i2i.mode === m && (m === "img2img" || i2i.maskSourceMode === mSrc);
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => setI2i((p) => ({ ...p, mode: m, maskSourceMode: mSrc }))}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                            active
+                              ? "bg-white dark:bg-[#252b3b] text-[#1a73e8] dark:text-blue-400 shadow-2xs font-semibold"
+                              : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Source Canvas + Output Stage Two-Column Grid */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+                  {/* Left: Source Image or Dual-Canvas Touch Inpaint Painter */}
+                  <div className="space-y-3">
+                    {i2i.mode === "inpaint" && i2i.maskSourceMode === "sketch" ? (
+                      <InpaintCanvas
+                        backgroundUrl={i2iPreviewUrl}
+                        onBackgroundUpload={(dataUrl, w, h) => {
+                          setI2iPreviewUrl(dataUrl);
+                          setI2iNaturalSize({ w, h });
+                          setI2i((p) => ({
+                            ...p,
+                            init_image: dataUrl,
+                            init_path: null,
+                            mask_image: null,
+                          }));
+                        }}
+                        onMaskChange={(maskDataUrl) =>
+                          setI2i((p) => ({ ...p, mask_image: maskDataUrl }))
+                        }
+                      />
+                    ) : (
+                      <div className="space-y-3">
+                        <label className="relative flex flex-col items-center justify-center w-full h-[380px] sm:h-[440px] rounded-2xl border border-dashed border-[#cfd5e0] dark:border-[#2e3547] bg-[#f8f9fb] dark:bg-[#141720] hover:border-[#1a73e8] overflow-hidden cursor-pointer transition">
+                          {i2iPreviewUrl ? (
+                            <img
+                              src={i2iPreviewUrl}
+                              alt="Source"
+                              className="w-full h-full object-contain"
+                            />
+                          ) : (
+                            <div className="text-center px-4 text-xs text-gray-400 space-y-1.5">
+                              <Upload className="w-6 h-6 mx-auto text-gray-400" />
+                              <p className="font-medium text-gray-500 dark:text-gray-400">
+                                {t("点击或拖入原图", "Click or drop source image")}
+                              </p>
+                            </div>
+                          )}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const f = e.target.files?.[0];
+                              if (!f) return;
+                              const url = await fileToDataUrl(f);
+                              const im = new Image();
+                              im.onload = () =>
+                                setI2iNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
+                              im.src = url;
+                              setI2iPreviewUrl(url);
+                              setI2i((p) => ({ ...p, init_image: url, init_path: null }));
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+
+                        {i2i.mode === "inpaint" && i2i.maskSourceMode === "upload" && (
+                          <label className="relative flex flex-col items-center justify-center w-full h-44 rounded-2xl border border-dashed border-[#cfd5e0] dark:border-[#2e3547] bg-[#f8f9fb] dark:bg-[#141720] hover:border-[#1a73e8] overflow-hidden cursor-pointer transition">
+                            {i2i.mask_image ? (
+                              <img
+                                src={i2i.mask_image}
+                                alt="Mask"
+                                className="w-full h-full object-contain"
+                              />
+                            ) : (
+                              <div className="text-center px-4 text-xs text-gray-400">
+                                <p className="font-medium text-gray-500 dark:text-gray-400">
+                                  {t("点击上传黑白蒙版", "Click to upload binary mask")}
+                                </p>
+                              </div>
+                            )}
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={async (e) => {
+                                const f = e.target.files?.[0];
+                                if (!f) return;
+                                const url = await fileToDataUrl(f);
+                                setI2i((p) => ({ ...p, mask_image: url }));
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right: Read-Only Portrait Output Stage */}
+                  <OutputStage
+                    items={i2iOutputs}
+                    selectedSlot={i2iSelSlot}
+                    onSelectSlot={setI2iSelSlot}
+                    progress={genTarget === "img2img" ? progress : null}
+                    isGenerating={isGenerating && genTarget === "img2img"}
+                    compactHeight={stageCompact}
+                    onToggleCompactHeight={toggleStageCompact}
+                    telemetryText={i2iTelemetry}
+                    onOpenLightbox={(urls, index) =>
+                      setLightbox({
+                        source: "img2img",
+                        urls,
+                        index,
+                        onIndexChange: (idx) => setI2iSelSlot(idx),
+                      })
+                    }
+                    onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}
+                    onSendToInpaint={(it) => loadIntoImg2Img(it, "inpaint")}
+                    onSendToUpscale={(it) => loadIntoUpscale(it)}
+                    onFavorite={async (it) => {
+                      if (!it.path) return;
+                      const r = await studioApi.favoriteImage(it.path);
+                      showToast(r.message);
+                    }}
+                  />
+                </div>
+
+                <Composer
+                  mode="img2img"
+                  state={i2i}
+                  onChange={(patch) => setI2i((p) => ({ ...p, ...patch }))}
+                  boot={boot}
+                  lastSeed={i2iLastSeed}
+                  isGenerating={isGenerating}
+                  stoppingAfterCurrent={stoppingAfterCurrent}
+                  onGenerate={runImg2Img}
+                  onInterrupt={handleInterrupt}
+                  onImportPngFile={(f) => importPngParams(f, "img2img")}
+                  onParseText={() => parsePromptOrClipboard("img2img")}
+                  onLoadLastParams={() => loadLastGeneratedParams("img2img")}
+                />
+              </div>
+            )}
+
+            {/* ==================== TAB 3: 图库 ==================== */}
+            {tab === "gallery" && (
+              <GalleryView
+                sources={boot?.browser_sources || ["New: All"]}
+                onOpenLightbox={(urls, index, onIndexChange) =>
+                  setLightbox({ source: "static", urls, index, onIndexChange })
+                }
+                onSendToTxt2Img={sendGalleryToTxt2Img}
+                onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}
+                onSendToInpaint={(it) => loadIntoImg2Img(it, "inpaint")}
+                onSendToUpscale={(it) => loadIntoUpscale(it)}
+                onToast={showToast}
+              />
+            )}
+
+            {/* ==================== TAB 4: 超分放大 ==================== */}
+            {tab === "upscale" && (
+              <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-5 pb-10">
+                <div className="space-y-4 text-xs">
+                  <label className="relative flex flex-col items-center justify-center w-full h-[380px] rounded-2xl border border-dashed border-[#cfd5e0] dark:border-[#2e3547] bg-[#f8f9fb] dark:bg-[#141720] hover:border-[#1a73e8] overflow-hidden cursor-pointer transition">
+                    {extSrcUrl ? (
+                      <img src={extSrcUrl} alt="Source" className="w-full h-full object-contain" />
+                    ) : (
+                      <div className="text-center px-6 text-gray-400 space-y-1.5">
+                        <Upload className="w-6 h-6 mx-auto" />
+                        <p className="font-medium text-gray-600 dark:text-gray-300">
+                          {t("点击或拖入需要超分放大的图片", "Click or drop an image to upscale")}
+                        </p>
+                      </div>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        const url = await fileToDataUrl(f);
+                        setExtSrcUrl(url);
+                        setExtSrcData({ dataUrl: url });
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+
+                  <div className="rounded-2xl border border-[#e6e8ee] dark:border-[#242936] bg-[#f9fafb] dark:bg-[#151821] p-4 space-y-3.5">
+                    <div>
+                      <div className="flex justify-between mb-1">
+                        <span className="text-gray-500">{t("放大倍率", "Scale by")}</span>
+                        <span className="font-mono font-semibold">{extScale}×</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={8}
+                        step={0.05}
+                        value={extScale}
+                        onChange={(e) => setExtScale(Number(e.target.value))}
+                        className="agy-range w-full"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-gray-500 mb-1">
+                          {t("主放大器", "Upscaler 1")}
+                        </label>
+                        <select
+                          value={extUp1}
+                          onChange={(e) => setExtUp1(e.target.value)}
+                          className="w-full h-8.5 px-2.5 rounded-lg bg-white dark:bg-[#191d27] border border-gray-200 dark:border-white/10 outline-none"
+                        >
+                          {(boot?.pixel_upscalers || ["SwinIR_4x.v2", "Lanczos"]).map((u) => (
+                            <option key={u} value={u}>
+                              {u === "SwinIR_4x.v2" ? "SwinIR v2 (SwinIR_4x.v2)" : u}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-gray-500 mb-1">
+                          {t("混合副放大器", "Upscaler 2")}
+                        </label>
+                        <select
+                          value={extUp2}
+                          onChange={(e) => setExtUp2(e.target.value)}
+                          className="w-full h-8.5 px-2.5 rounded-lg bg-white dark:bg-[#191d27] border border-gray-200 dark:border-white/10 outline-none"
+                        >
+                          {["None", ...(boot?.pixel_upscalers || [])].map((u) => (
+                            <option key={u} value={u}>
+                              {u === "SwinIR_4x.v2" ? "SwinIR v2 (SwinIR_4x.v2)" : u}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {extUp2 !== "None" && (
+                      <div>
+                        <div className="flex justify-between mb-1">
+                          <span className="text-gray-500">
+                            {t("副放大器混合比例", "Upscaler 2 visibility")}
+                          </span>
+                          <span className="font-mono font-semibold">{extUp2Vis}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={extUp2Vis}
+                          onChange={(e) => setExtUp2Vis(Number(e.target.value))}
+                          className="agy-range w-full"
+                        />
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={extBusy}
+                      onClick={async () => {
+                        if (!extSrcData.dataUrl && !extSrcData.path) {
+                          showToast(t("请先选择原图", "Select an input image first"));
+                          return;
+                        }
+                        setExtBusy(true);
+                        try {
+                          const r = await studioApi.upscale({
+                            image: extSrcData.dataUrl || null,
+                            image_path: extSrcData.path || null,
+                            scale_by: extScale,
+                            upscaler_1: extUp1,
+                            upscaler_2: extUp2,
+                            upscaler_2_visibility: extUp2Vis,
+                          });
+                          setExtOut({
+                            url: r.url,
+                            info: `${r.src_width}×${r.src_height} → ${r.width}×${r.height} (${extUp1})`,
+                          });
+                        } catch (err: any) {
+                          showToast(err?.message || t("超分失败", "Upscale failed"));
+                        } finally {
+                          setExtBusy(false);
+                        }
+                      }}
+                      className="w-full h-9 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white font-semibold shadow-sm transition cursor-pointer"
+                    >
+                      {extBusy ? t("正在超分放大...", "Upscaling...") : t("开始超分放大", "Upscale")}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div
+                    onClick={() =>
+                      extOut && setLightbox({ source: "static", urls: [extOut.url], index: 0 })
+                    }
+                    className={`w-full h-[540px] sm:h-[620px] rounded-2xl bg-[#f7f8fa] dark:bg-[#13161d] border border-[#e6e8ee] dark:border-[#242936] overflow-hidden flex items-center justify-center ${
+                      extOut ? "cursor-zoom-in" : ""
+                    }`}
+                  >
+                    {extOut ? (
+                      <img src={extOut.url} alt="Upscaled" className="w-full h-full object-contain" />
+                    ) : (
+                      <span className="text-xs text-gray-400">
+                        {t("暂无输出图像", "No output image")}
+                      </span>
+                    )}
+                  </div>
+                  {extOut && (
+                    <p className="text-xs font-mono text-gray-500 px-1">{extOut.info}</p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ==================== TAB 5: 参数检视 ==================== */}
+            {tab === "inspector" && (
+              <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-5 pb-10 text-xs">
+                <label className="relative flex flex-col items-center justify-center w-full h-[460px] rounded-2xl border border-dashed border-[#cfd5e0] dark:border-[#2e3547] bg-[#f8f9fb] dark:bg-[#141720] hover:border-[#1a73e8] overflow-hidden cursor-pointer transition">
+                  {inspImgUrl ? (
+                    <img src={inspImgUrl} alt="Inspect" className="w-full h-full object-contain" />
+                  ) : (
+                    <div className="text-center px-6 text-gray-400 space-y-1.5">
+                      <FileSearch className="w-6 h-6 mx-auto" />
+                      <p className="font-medium text-gray-500 dark:text-gray-400">
+                        {t("点击或拖入 PNG 图片", "Click or drop a PNG image")}
+                      </p>
+                    </div>
+                  )}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      const url = await fileToDataUrl(f);
+                      setInspImgUrl(url);
+                      try {
+                        const r = await studioApi.inspectPng(url);
+                        setInspRaw(r.raw_infotext);
+                        setInspParsed(r.parsed);
+                        if (!r.found)
+                          showToast(
+                            t(
+                              "该图片不含 parameters 元数据",
+                              "No parameters metadata found in this image"
+                            )
+                          );
+                      } catch (err: any) {
+                        showToast(err?.message || t("解析失败", "Failed to inspect image"));
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+
+                <div className="rounded-2xl border border-[#e6e8ee] dark:border-[#242936] bg-[#f9fafb] dark:bg-[#151821] p-4 flex flex-col gap-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-gray-700 dark:text-gray-200">
+                      {t("生成参数", "Generation Parameters")}
+                    </span>
+                    {inspRaw && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(inspRaw);
+                          setInspCopied(true);
+                          setTimeout(() => setInspCopied(false), 1400);
+                        }}
+                        className="inline-flex items-center gap-1 text-[#1a73e8] cursor-pointer"
+                      >
+                        {inspCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{inspCopied ? t("已复制", "Copied") : t("复制", "Copy")}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <textarea
+                    rows={8}
+                    readOnly
+                    value={inspRaw}
+                    placeholder={t(
+                      "上传 PNG 后在此显示完整参数文本...",
+                      "Generation parameters will appear here after loading a PNG..."
+                    )}
+                    className="w-full p-3 rounded-xl bg-white dark:bg-[#10131a] border border-[#e6e8ee] dark:border-white/8 font-mono text-[11.5px] outline-none"
+                  />
+
+                  {Object.keys(inspParsed).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setT2i((prev) => applyParsedToTxt2Img(inspParsed, prev, boot));
+                          setTab("txt2img");
+                          showToast(t("已将参数填入文生图", "Applied parameters to txt2img"));
+                        }}
+                        className="inline-flex items-center gap-1.5 h-8.5 px-3.5 rounded-lg bg-[#1a73e8] text-white font-medium cursor-pointer"
+                      >
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                        <span>{t("填入文生图", "Send to txt2img")}</span>
+                      </button>
+                      {inspImgUrl && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              loadIntoImg2Img({ url: inspImgUrl, infotext: inspRaw }, "img2img")
+                            }
+                            className="inline-flex items-center gap-1.5 h-8.5 px-3 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#191d27] cursor-pointer"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            <span>{t("送到图生图", "Send to img2img")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              loadIntoImg2Img({ url: inspImgUrl, infotext: inspRaw }, "inpaint")
+                            }
+                            className="inline-flex items-center gap-1.5 h-8.5 px-3 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#191d27] cursor-pointer"
+                          >
+                            <Paintbrush className="w-3.5 h-3.5" />
+                            <span>{t("局部重绘", "Inpaint")}</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ==================== TAB 6: 引擎与设置 ==================== */}
+            {tab === "settings" && boot && (
+              <SettingsView
+                options={boot.options}
+                onSave={async (updates) => {
+                  const res = await studioApi.updateOptions(updates);
+                  setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+                  showToast(t("配置已保存并生效", "Settings saved and applied"));
+                }}
+              />
+            )}
+          </main>
+
+          {/* Desktop Right Pinned Parameter Inspector Drawer */}
+          {showRightParams && paramsDrawerOpen && (
+            <aside className="hidden xl:block w-[310px] flex-shrink-0 border-l border-[#efefef] dark:border-[#1e222d] bg-[#fbfcfd] dark:bg-[#11141b] p-4 overflow-y-auto">
+              <ParamsPanel
+                mode={tab === "img2img" ? "img2img" : "txt2img"}
+                state={tab === "img2img" ? i2i : t2i}
+                onChange={(patch) =>
+                  tab === "img2img"
+                    ? setI2i((p) => ({ ...p, ...patch }))
+                    : setT2i((p) => ({ ...p, ...patch }))
+                }
+                boot={boot}
+                lastSeed={tab === "img2img" ? i2iLastSeed : t2iLastSeed}
+                onMatchImageSize={
+                  tab === "img2img"
+                    ? () => {
+                        if (i2iNaturalSize.w > 0) {
+                          setI2i((p) => ({
+                            ...p,
+                            width: Math.floor(i2iNaturalSize.w / 8) * 8,
+                            height: Math.floor(i2iNaturalSize.h / 8) * 8,
+                          }));
+                          showToast(
+                            t(
+                              `已匹配原图尺寸 ${i2iNaturalSize.w}×${i2iNaturalSize.h}`,
+                              `Matched source dimensions ${i2iNaturalSize.w}×${i2iNaturalSize.h}`
+                            )
+                          );
+                        } else {
+                          showToast(t("请先载入原图", "Load a source image first"));
+                        }
+                      }
+                    : undefined
+                }
+              />
+            </aside>
+          )}
+
+          {/* Mobile / Tablet Slide-Over Parameter Drawer */}
+          {showRightParams && mobileParamsOpen && (
+            <div className="fixed inset-0 z-50 xl:hidden flex justify-end">
+              <div
+                className="fixed inset-0 bg-black/40 backdrop-blur-2xs"
+                onClick={() => setMobileParamsOpen(false)}
+              />
+              <aside className="relative z-10 w-[320px] max-w-[88vw] h-full bg-white dark:bg-[#13161e] border-l border-[#e6e8ee] dark:border-[#242936] p-4 overflow-y-auto shadow-2xl">
+                <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#eef0f4] dark:border-white/8">
+                  <span className="text-xs font-semibold">
+                    {t("参数面板", "Parameters")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMobileParamsOpen(false)}
+                    className="w-7 h-7 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <ParamsPanel
+                  mode={tab === "img2img" ? "img2img" : "txt2img"}
+                  state={tab === "img2img" ? i2i : t2i}
+                  onChange={(patch) =>
+                    tab === "img2img"
+                      ? setI2i((p) => ({ ...p, ...patch }))
+                      : setT2i((p) => ({ ...p, ...patch }))
+                  }
+                  boot={boot}
+                  lastSeed={tab === "img2img" ? i2iLastSeed : t2iLastSeed}
+                  onMatchImageSize={
+                    tab === "img2img"
+                      ? () => {
+                          if (i2iNaturalSize.w > 0) {
+                            setI2i((p) => ({
+                              ...p,
+                              width: Math.floor(i2iNaturalSize.w / 8) * 8,
+                              height: Math.floor(i2iNaturalSize.h / 8) * 8,
+                            }));
+                            showToast(
+                              t(
+                                `已匹配原图尺寸 ${i2iNaturalSize.w}×${i2iNaturalSize.h}`,
+                                `Matched source dimensions ${i2iNaturalSize.w}×${i2iNaturalSize.h}`
+                              )
+                            );
+                          }
+                        }
+                      : undefined
+                  }
+                />
+              </aside>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

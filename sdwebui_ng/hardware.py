@@ -1,0 +1,169 @@
+"""Automatic NVIDIA GPU Capability & Memory Tier Profiler (`sm_75` Turing -> `sm_120` Blackwell).
+
+Enables a single unified codebase to run at 100% hardware ceiling on RTX 5090 (Blackwell, 32GB, 96MB L2)
+while automatically adapting precision, SRAM tile shapes, L2 pinning, FP8, CUDAGraph LRU capacity,
+Tiled VAE thresholds, and CLIP CPU offloading across RTX 40-series, 30-series / RTX A4000, and 20-series (8GB+).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import torch
+
+try:
+    import triton  # noqa: F401
+
+    HAS_TRITON = True
+except Exception:
+    HAS_TRITON = False
+
+
+@dataclass(frozen=True)
+class GPUHardwareProfile:
+    has_cuda: bool
+    has_triton: bool
+    device_name: str
+    arch_family: str
+    cc_major: int
+    cc_minor: int
+    vram_total_gb: float
+    l2_cache_mb: float
+    sm_count: int
+
+    # Compute & Precision Capabilities
+    supports_bf16: bool
+    supports_triton_ops: bool
+    supports_vae_512_triton: bool
+    supports_sage_int8: bool
+    supports_fp8_linear: bool
+    supports_l2_persistence: bool
+
+    # Memory & SM Occupancy Adaptations
+    offload_clip_to_cpu: bool
+    allow_cudagraph: bool
+    max_cached_graphs: int
+    tiled_vae_threshold_px: int
+    upscale_tile_size: int
+    sage_compact_tiles: bool
+
+    @property
+    def cc_tag(self) -> str:
+        return f"sm_{self.cc_major}{self.cc_minor}" if self.has_cuda else "cpu"
+
+
+def _arch_family_name(major: int, minor: int) -> str:
+    cc = (major, minor)
+    if cc >= (10, 0):
+        return "Blackwell"
+    if cc >= (9, 0):
+        return "Hopper"
+    if cc == (8, 9):
+        return "Ada"
+    if cc >= (8, 0):
+        return "Ampere"
+    if cc == (7, 5):
+        return "Turing"
+    return f"CUDA {major}.{minor}"
+
+
+def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
+    if not torch.cuda.is_available():
+        return GPUHardwareProfile(
+            has_cuda=False,
+            has_triton=False,
+            device_name="CPU",
+            arch_family="CPU",
+            cc_major=0,
+            cc_minor=0,
+            vram_total_gb=0.0,
+            l2_cache_mb=0.0,
+            sm_count=0,
+            supports_bf16=False,
+            supports_triton_ops=False,
+            supports_vae_512_triton=False,
+            supports_sage_int8=False,
+            supports_fp8_linear=False,
+            supports_l2_persistence=False,
+            offload_clip_to_cpu=False,
+            allow_cudagraph=False,
+            max_cached_graphs=0,
+            tiled_vae_threshold_px=1024 * 1024,
+            upscale_tile_size=256,
+            sage_compact_tiles=True,
+        )
+
+    props = torch.cuda.get_device_properties(device_id)
+    major, minor = int(props.major), int(props.minor)
+    cc = (major, minor)
+    vram_gb = float(props.total_memory) / (1024.0**3)
+    l2_mb = float(getattr(props, "L2_cache_size", 0)) / (1024.0**2)
+    sm_count = int(getattr(props, "multi_processor_count", 0))
+
+    # Feature Matrix:
+    # - sm_75+ (Turing 20-series+): Fused elementwise/reduction Triton ops + NHWC + CUDAGraph
+    # - sm_80+ (Ampere 30-series / A4000+): Native BF16 + Split-D 512 VAE Triton (<43KB SRAM) + SageAttention INT8 MMA
+    # - sm_89+ (Ada 40-series / Hopper / Blackwell 50-series): Hardware FP8 Tensor Core (_scaled_mm)
+    # - L2 >= 32MB (Ada 4070+ / Hopper / Blackwell): L2 Persistence Window Pinning without starving regular conv/GEMM L2
+    supports_bf16 = cc >= (8, 0) and torch.cuda.is_bf16_supported()
+    supports_triton_ops = HAS_TRITON and cc >= (7, 5)
+    supports_vae_512_triton = HAS_TRITON and cc >= (8, 0)
+    supports_sage_int8 = HAS_TRITON and cc >= (8, 0)
+    supports_fp8_linear = cc >= (8, 9)
+    supports_l2_persistence = cc >= (8, 0) and l2_mb >= 32.0
+
+    # VRAM Tiers:
+    # - >= 22GB (3090 / 4090 / A5000 / 5090): 10 CUDAGraph slots, 4.2MP full-frame VAE, 384px SR tile
+    # - 11GB - 21GB (A4000 16G / 4060Ti 16G / 3060 12G / 4070 12G / 2080Ti 11G): 3-4 CUDAGraph slots, 2.36MP VAE
+    # - < 10.8GB (3070 8G / 3080 10G / 4060 8G / 2070 8G): Auto CLIP CPU offload (saves 1.3GB VRAM), eager fused ops
+    offload_clip = vram_gb < 10.8
+    allow_cg = vram_gb >= 10.8
+    if vram_gb >= 22.0:
+        max_graphs = 10
+        tile_vae_px = 2048 * 2048
+        sr_tile = 384
+    elif vram_gb >= 14.5:
+        max_graphs = 4
+        tile_vae_px = 1536 * 1536
+        sr_tile = 256
+    elif vram_gb >= 10.8:
+        max_graphs = 2
+        tile_vae_px = 1280 * 1536
+        sr_tile = 256
+    else:
+        max_graphs = 0
+        tile_vae_px = 1024 * 1280
+        sr_tile = 256
+
+    return GPUHardwareProfile(
+        has_cuda=True,
+        has_triton=HAS_TRITON,
+        device_name=str(props.name),
+        arch_family=_arch_family_name(major, minor),
+        cc_major=major,
+        cc_minor=minor,
+        vram_total_gb=round(vram_gb, 2),
+        l2_cache_mb=round(l2_mb, 1),
+        sm_count=sm_count,
+        supports_bf16=supports_bf16,
+        supports_triton_ops=supports_triton_ops,
+        supports_vae_512_triton=supports_vae_512_triton,
+        supports_sage_int8=supports_sage_int8,
+        supports_fp8_linear=supports_fp8_linear,
+        supports_l2_persistence=supports_l2_persistence,
+        offload_clip_to_cpu=offload_clip,
+        allow_cudagraph=allow_cg,
+        max_cached_graphs=max_graphs,
+        tiled_vae_threshold_px=tile_vae_px,
+        upscale_tile_size=sr_tile,
+        sage_compact_tiles=(0 < sm_count < 80),
+    )
+
+
+_CACHED_PROFILE: GPUHardwareProfile | None = None
+
+
+def get_hardware_profile() -> GPUHardwareProfile:
+    global _CACHED_PROFILE
+    if _CACHED_PROFILE is None:
+        _CACHED_PROFILE = detect_hardware_profile(0)
+    return _CACHED_PROFILE

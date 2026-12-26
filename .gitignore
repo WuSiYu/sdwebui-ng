@@ -1,0 +1,26 @@
+# Virtual environments & caches
+/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+/.cache/
+
+# Root runtime config & generated outputs / weights (leading slash preserves sdwebui_ng/models/)
+/config.json
+/outputs/
+/models/
+/embeddings/
+
+# Frontend build dependencies (compiled sdwebui_ng/static/ IS tracked for zero-Node installs)
+/web/node_modules/
+/web/.vite/
+
+# Packaging & OS artifacts
+/build/
+/dist/
+*.egg-info/
+.DS_Store
+Thumbs.db
