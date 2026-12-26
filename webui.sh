@@ -4,6 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
+# On WSL2, ensure host-bridged /usr/lib/wsl/lib/libcuda.so.1 takes precedence over any Linux stub libraries
+if [ -e "/dev/dxg" ] && [ -d "/usr/lib/wsl/lib" ]; then
+    case ":${LD_LIBRARY_PATH:-}:" in
+        *:/usr/lib/wsl/lib:*) ;;
+        *) export LD_LIBRARY_PATH="/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ;;
+    esac
+fi
+
 detect_cuda_wheel_tag() {
     if [ -n "${SDWEBUI_CUDA_TAG:-}" ]; then
         echo "${SDWEBUI_CUDA_TAG}"

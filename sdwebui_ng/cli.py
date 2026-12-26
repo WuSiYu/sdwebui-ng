@@ -39,9 +39,11 @@ def create_full_app(preload: bool = True) -> FastAPI:
     if hw.has_cuda:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cuda.matmul.allow_fp16_accumulation = True
+        if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+            torch.backends.cuda.matmul.allow_fp16_accumulation = True
+        wsl_tag = " [WSL2]" if hw.is_wsl else ""
         print(
-            f"[sdwebui-ng] GPU: {hw.device_name} ({hw.arch_family} {hw.cc_tag}, "
+            f"[sdwebui-ng] GPU: {hw.device_name}{wsl_tag} ({hw.arch_family} {hw.cc_tag}, "
             f"{hw.vram_total_gb}GB VRAM, {hw.l2_cache_mb}MB L2, {hw.sm_count} SMs) | "
             f"BF16={hw.supports_bf16} SageINT8={hw.supports_sage_int8} "
             f"FP8={hw.supports_fp8_linear} L2Pin={hw.supports_l2_persistence}"

@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import torch
 
+from sdwebui_ng import is_wsl_environment
+
 try:
     import triton  # noqa: F401
 
@@ -21,6 +23,7 @@ except Exception:
 @dataclass(frozen=True)
 class GPUHardwareProfile:
     has_cuda: bool
+    is_wsl: bool
     has_triton: bool
     device_name: str
     arch_family: str
@@ -67,9 +70,11 @@ def _arch_family_name(major: int, minor: int) -> str:
 
 
 def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
+    is_wsl = is_wsl_environment()
     if not torch.cuda.is_available():
         return GPUHardwareProfile(
             has_cuda=False,
+            is_wsl=is_wsl,
             has_triton=False,
             device_name="CPU",
             arch_family="CPU",
@@ -136,6 +141,7 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
 
     return GPUHardwareProfile(
         has_cuda=True,
+        is_wsl=is_wsl,
         has_triton=HAS_TRITON,
         device_name=str(props.name),
         arch_family=_arch_family_name(major, minor),

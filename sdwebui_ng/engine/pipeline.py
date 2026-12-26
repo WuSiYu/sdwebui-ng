@@ -157,7 +157,8 @@ class SDXLPipelineManager:
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
-            torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
         self.lock = threading.Lock()
         self.state = GenerationState()
 

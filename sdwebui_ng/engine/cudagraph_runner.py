@@ -45,6 +45,8 @@ class CUDAGraphUNetRunner:
 
     def clear_graphs(self) -> None:
         self._slots.clear()
+        if hasattr(self, "_shared_res_buffers"):
+            self._shared_res_buffers.clear()
 
     def _run_step_body(
         self,
@@ -335,20 +337,29 @@ class PreparedTrajectoryDenoiser:
         self.dc_end = int(self.total_steps * deepcache_end_ratio)
 
         # Shared static buffers for delta (Late-CFG) and deep feature (DeepCache) across steps!
-        # Keyed by resolution so CUDAGraph pointers stay bound across calls of the same resolution!
+        # Keyed by (b_img, h_lat, w_lat) so CUDAGraph pointers stay bound across profile switches!
         res_key = (b_img, h_lat, w_lat)
         if not hasattr(runner, "_shared_res_buffers"):
-            runner._shared_res_buffers = {}
+            runner._shared_res_buffers = OrderedDict()
         if res_key not in runner._shared_res_buffers:
+            if len(runner._shared_res_buffers) >= 6:
+                old_res, _ = runner._shared_res_buffers.popitem(last=False)
+                for sk in [k for k in runner._slots if (k[1], k[2], k[3]) == old_res]:
+                    del runner._slots[sk]
             delta_b = torch.zeros((b_img, 4, h_lat, w_lat), device=self.device, dtype=torch.float32)
-            deep_b = torch.empty(
+            runner._shared_res_buffers[res_key] = [delta_b, None]
+        else:
+            runner._shared_res_buffers.move_to_end(res_key)
+
+        res_entry = runner._shared_res_buffers[res_key]
+        if self.enable_deepcache and res_entry[1] is None:
+            res_entry[1] = torch.empty(
                 (2 * b_img, 640, h_lat, w_lat),
                 device=self.device,
                 dtype=self.dtype,
                 memory_format=torch.channels_last,
             ).zero_()
-            runner._shared_res_buffers[res_key] = (delta_b, deep_b)
-        self.shared_delta_buf, self.shared_deep_buf = runner._shared_res_buffers[res_key]
+        self.shared_delta_buf, self.shared_deep_buf = res_entry[0], res_entry[1]
 
         # Resolve per-call-step (cond_idx, uncond_idx) schedule & precompute unique Cross-KV branches!
         max_calls = self.total_steps * 2 + 2
@@ -526,20 +537,45 @@ class PreparedTrajectoryDenoiser:
             )
             return out_buf
 
-        slot = self.runner._get_or_capture_slot(
-            kind=kind,
-            b_img=self.b_img,
-            h_lat=self.h_lat,
-            w_lat=self.w_lat,
-            n_ctx=br["n_ctx"],
-            has_mask=has_mask,
-            use_triton=self.use_triton,
-            attn_backend=self.attn_backend,
-            enable_fp8=self.enable_fp8,
-            use_l2_persistence=self.use_l2_persistence,
-            shared_delta_buf=self.shared_delta_buf,
-            shared_deep_buf=self.shared_deep_buf,
-        )
+        try:
+            slot = self.runner._get_or_capture_slot(
+                kind=kind,
+                b_img=self.b_img,
+                h_lat=self.h_lat,
+                w_lat=self.w_lat,
+                n_ctx=br["n_ctx"],
+                has_mask=has_mask,
+                use_triton=self.use_triton,
+                attn_backend=self.attn_backend,
+                enable_fp8=self.enable_fp8,
+                use_l2_persistence=self.use_l2_persistence,
+                shared_delta_buf=self.shared_delta_buf,
+                shared_deep_buf=self.shared_deep_buf,
+            )
+        except (torch.OutOfMemoryError, RuntimeError):
+            # Graceful fallback to eager fused-Triton execution when high-res capture exceeds VRAM or WDDM limits
+            self.runner.clear_graphs()
+            torch.cuda.empty_cache()
+            self.use_cudagraph = False
+            out_buf = torch.empty_like(x_lat)
+            self.runner._run_step_body(
+                kind,
+                self.b_img,
+                x_lat,
+                c_in,
+                c_out,
+                torch.tensor([self.cfg_scale], device=self.device, dtype=torch.float32),
+                step_rbs,
+                kvs,
+                mask,
+                out_buf,
+                self.shared_delta_buf,
+                self.shared_deep_buf,
+                self.use_triton,
+                self.attn_backend,
+                self.enable_fp8,
+            )
+            return out_buf
 
         if self.runner.exec_stream is not None:
             main_st = torch.cuda.current_stream(self.device)

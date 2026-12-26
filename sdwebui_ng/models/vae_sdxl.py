@@ -290,8 +290,12 @@ class SDXLAutoencoderKL(nn.Module):
 
             return self._raw_decode(z, use_triton=use_triton)
         except torch.OutOfMemoryError:
+            self._decode_graphs.clear()
             torch.cuda.empty_cache()
             return self.decode_tiled(z, use_triton=use_triton)
+        except RuntimeError:
+            self._decode_graphs.clear()
+            return self._raw_decode(z, use_triton=use_triton)
 
     @torch.inference_mode()
     def decode_tiled(
