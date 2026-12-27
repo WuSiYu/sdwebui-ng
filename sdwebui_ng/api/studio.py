@@ -270,6 +270,12 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         if not opts.sd_model_checkpoint and checkpoints:
             opts.sd_model_checkpoint = checkpoints[0]
         vaes = pm.list_vaes()
+        has_legacy = Path(opts.legacy_outputs_dir).is_dir()
+        sources = (
+            BROWSER_SOURCES
+            if has_legacy
+            else [s for s in BROWSER_SOURCES if not s.startswith("Legacy ")]
+        )
         return {
             "status": _status_payload(),
             "presets": _build_preset_specs(),
@@ -280,7 +286,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             "schedulers": list(SCHEDULER_NAMES),
             "upscalers": upscalers,
             "pixel_upscalers": [u for u in upscalers if not u.startswith("Latent")],
-            "browser_sources": BROWSER_SOURCES,
+            "browser_sources": sources,
             "options": opts.to_dict(),
         }
 
@@ -383,8 +389,11 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     def studio_refresh() -> dict[str, Any]:
         pm = _pipe()
         pm.lora_manager.refresh()
+        ckpts = pm.list_checkpoints()
+        if not pm.opts.sd_model_checkpoint and ckpts:
+            pm.opts.sd_model_checkpoint = ckpts[0]
         return {
-            "checkpoints": pm.list_checkpoints() or [pm.opts.sd_model_checkpoint],
+            "checkpoints": ckpts or ([pm.opts.sd_model_checkpoint] if pm.opts.sd_model_checkpoint else []),
             "vaes": pm.list_vaes(),
             "loras": sorted(pm.lora_manager.available_loras.keys()),
             "status": _status_payload(),

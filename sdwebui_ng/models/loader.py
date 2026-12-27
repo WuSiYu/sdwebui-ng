@@ -235,39 +235,44 @@ class LoadedSDXLBundle:
 
 def discover_sdxl_checkpoints(models_dir: str | Path) -> list[Path]:
     sd_dir = Path(models_dir) / "Stable-diffusion"
-    if not sd_dir.exists():
+    if not sd_dir.is_dir():
         return []
-    res: list[Path] = []
+    large: list[Path] = []
+    all_files: list[Path] = []
     for p in sorted(sd_dir.rglob("*.safetensors")):
-        # Heuristic: SDXL full checkpoints are ~6.4GB - 7.5GB (or >5GB); filter out SD1.5 (~2-4.3GB) in Phase 1 SDXL-only mode
+        # Prefer >=5GB full SDXL checkpoints when sharing a mixed SD1.5+SDXL folder; fall back to any .safetensors if pruned/FP8
         try:
+            if not p.is_file():
+                continue
+            all_files.append(p)
             if p.stat().st_size >= 5_000_000_000:
-                res.append(p)
+                large.append(p)
         except OSError:
             continue
-    return res
+    return large if large else all_files
 
 
 def discover_vaes(models_dir: str | Path) -> list[Path]:
     vae_dir = Path(models_dir) / "VAE"
-    if not vae_dir.exists():
+    if not vae_dir.is_dir():
         return []
     res: list[Path] = []
     for ext in ("*.safetensors", "*.pt", "*.ckpt"):
-        res.extend(sorted(vae_dir.rglob(ext)))
+        res.extend(p for p in sorted(vae_dir.rglob(ext)) if p.is_file())
     return res
 
 
 def resolve_checkpoint_path(name_or_title: str, models_dir: str | Path) -> Path:
-    clean = name_or_title.split("[")[0].strip()
+    clean = (name_or_title or "").split("[")[0].strip()
     candidates = discover_sdxl_checkpoints(models_dir)
-    for p in candidates:
-        if p.name == clean or p.stem == clean:
-            return p
-    # Fallback exact path
-    direct = Path(models_dir) / "Stable-diffusion" / clean
-    if direct.exists():
-        return direct
+    if clean:
+        for p in candidates:
+            if p.name == clean or p.stem == clean:
+                return p
+        # Fallback exact file path (must be a file, never the parent directory when clean == ""!)
+        direct = Path(models_dir) / "Stable-diffusion" / clean
+        if direct.is_file():
+            return direct
     if candidates:
         return candidates[0]
     raise FileNotFoundError(f"No SDXL .safetensors checkpoint found in {Path(models_dir) / 'Stable-diffusion'}")
@@ -326,7 +331,7 @@ def load_sdxl_checkpoint_fast(
     vae_shorthash: str | None = None
     if external_vae_path is not None:
         ext_p = Path(external_vae_path)
-        if ext_p.exists():
+        if ext_p.is_file():
             vae_name = ext_p.name
             vae_shorthash, _ = compute_autov2_hash(ext_p)
             if ext_p.suffix.lower() == ".safetensors":

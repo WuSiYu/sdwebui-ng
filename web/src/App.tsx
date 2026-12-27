@@ -274,7 +274,11 @@ export const App: React.FC = () => {
           setExtUp1(pref);
           setT2i((p) => ({
             ...p,
-            hr_upscaler: data.upscalers.includes("SwinIR_4x.v2") ? "SwinIR_4x.v2" : p.hr_upscaler,
+            hr_upscaler: data.upscalers.includes("SwinIR_4x.v2")
+              ? "SwinIR_4x.v2"
+              : data.upscalers.includes(p.hr_upscaler)
+                ? p.hr_upscaler
+                : "Latent",
           }));
         }
       })
