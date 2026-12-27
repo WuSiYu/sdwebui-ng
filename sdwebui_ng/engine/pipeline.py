@@ -511,17 +511,23 @@ class SDXLPipelineManager:
 
                 hr_steps_req = (p.hr_second_pass_steps or p.steps) if p.enable_hr else 0
                 if p.enable_hr:
+                    # Exact A1111 `sample_hr_pass` passes explicit `steps = self.hr_second_pass_steps or self.steps`
+                    # into `setup_img2img_steps(p, steps)` where `if opts.img2img_fix_steps or steps is not None:`
+                    # is ALWAYS True — so Hires.fix always scales full_steps = int(req / ds) and runs exact req steps!
                     hr_full_steps, hr_t_enc = setup_img2img_steps(
-                        hr_steps_req, p.denoising_strength, fix_steps=self.opts.img2img_fix_steps
+                        hr_steps_req, p.denoising_strength, fix_steps=True
                     )
-                    hr_sigmas_all, _ = build_sigmas(
-                        hr_full_steps,
-                        p.scheduler,
-                        spec.default_scheduler,
-                        self.schedule,
-                        discard_next_to_last_sigma=discard_penult,
-                    )
-                    hr_sigmas = hr_sigmas_all[hr_full_steps - hr_t_enc - 1 :]
+                    if hr_full_steps <= 0 or hr_t_enc < 0:
+                        hr_sigmas = torch.empty(0)
+                    else:
+                        hr_sigmas_all, _ = build_sigmas(
+                            hr_full_steps,
+                            p.scheduler,
+                            spec.default_scheduler,
+                            self.schedule,
+                            discard_next_to_last_sigma=discard_penult,
+                        )
+                        hr_sigmas = hr_sigmas_all[hr_full_steps - hr_t_enc - 1 :]
                     total_steps_per_iter = p.steps + max(0, len(hr_sigmas) - 1)
                 else:
                     hr_sigmas = torch.empty(0)
@@ -1070,14 +1076,18 @@ class SDXLPipelineManager:
                 spec = get_sampler_spec(p.sampler_name)
                 discard_penult = spec.discard_next_to_last_sigma or self.opts.always_discard_next_to_last_sigma
                 full_steps, t_enc = setup_img2img_steps(p.steps, p.denoising_strength, fix_steps=self.opts.img2img_fix_steps)
-                sigmas_all, sched_label = build_sigmas(
-                    full_steps,
-                    p.scheduler,
-                    spec.default_scheduler,
-                    self.schedule,
-                    discard_next_to_last_sigma=discard_penult,
-                )
-                sigma_sched = sigmas_all[full_steps - t_enc - 1 :]
+                if full_steps <= 0 or p.denoising_strength <= 0:
+                    sched_label = p.scheduler if p.scheduler != "Automatic" else (spec.default_scheduler or "Uniform")
+                    sigma_sched = torch.empty(0)
+                else:
+                    sigmas_all, sched_label = build_sigmas(
+                        full_steps,
+                        p.scheduler,
+                        spec.default_scheduler,
+                        self.schedule,
+                        discard_next_to_last_sigma=discard_penult,
+                    )
+                    sigma_sched = sigmas_all[full_steps - t_enc - 1 :]
                 eff_steps = max(0, len(sigma_sched) - 1)
 
                 n_iter = max(1, int(p.batch_count))
