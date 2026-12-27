@@ -69,13 +69,41 @@ def _build_preset_specs() -> list[dict[str, str]]:
 
 
 def _detect_preset_id(opts) -> str:
-    if not opts.use_triton_kernels and not opts.use_cudagraph:
-        return "reference_eager"
-    if opts.enable_deepcache or opts.enable_fp8_linear:
-        return "blackwell_turbo"
-    if opts.attention_backend == "sage_int8" or opts.enable_late_cfg_cache:
-        return "sage_fast"
-    return "exact_fast"
+    """Strict 8-field signature check; any manual deviation maps cleanly to `'custom'`."""
+    sig = (
+        bool(opts.use_triton_kernels),
+        bool(opts.use_cudagraph),
+        bool(opts.use_vae_cudagraph),
+        bool(opts.use_l2_persistence),
+        str(opts.attention_backend),
+        bool(opts.enable_late_cfg_cache),
+        bool(opts.enable_deepcache),
+        bool(opts.enable_fp8_linear),
+    )
+    exact_map = {
+        (True, True, True, True, "cudnn_sdpa", False, False, False): "exact_fast",
+        (True, True, True, True, "sage_int8", True, False, False): "sage_fast",
+        (True, True, True, True, "sage_int8", True, True, True): "blackwell_turbo",
+        (False, False, False, False, "cudnn_sdpa", False, False, False): "reference_eager",
+    }
+    return exact_map.get(sig, "custom")
+
+
+def _detect_rng_preset_id(opts) -> str:
+    """Strict 6-field parity check for Sampling & RNG profile (`cross_gpu` / `a1111_legacy` / `custom`)."""
+    sig = (
+        str(opts.randn_source).upper(),
+        str(opts.emphasis),
+        int(opts.eta_noise_seed_delta),
+        bool(opts.pad_cond_uncond),
+        bool(opts.sgm_noise_multiplier),
+        bool(opts.sdxl_clip_l_skip),
+    )
+    if sig == ("NV", "Original", 0, False, False, False):
+        return "cross_gpu"
+    if sig == ("GPU", "Original", 0, False, False, False):
+        return "a1111_legacy"
+    return "custom"
 
 
 def _decode_data_url(b64_str: str) -> Image.Image:
@@ -131,10 +159,13 @@ class StudioTxt2ImgRequest(BaseModel):
 
 
 class StudioImg2ImgRequest(BaseModel):
-    mode: str = "img2img"  # "img2img" | "inpaint"
+    mode: str = "img2img"  # "img2img" | "inpaint" | "inpaint_sketch"
     init_image: str | None = None  # data URL or null if init_path given
     init_path: str | None = None
     mask_image: str | None = None  # data URL or null
+    sketch_image: str | None = None  # RGBA colored paint stroke overlay data URL
+    sketch_alpha: float = 0.85
+    sketch_inpaint_only: bool = True
     mask_blur: float = 4.0
     inpaint_mask_invert: bool = False
     inpainting_fill: int = 1  # 0=fill, 1=original, 2=latent noise, 3=latent nothing
@@ -257,6 +288,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             "vae_shorthash": (b.vae_shorthash or "") if b else "",
             "loaded": b is not None,
             "preset_id": _detect_preset_id(opts),
+            "rng_preset_id": _detect_rng_preset_id(opts),
             "engine_flags": flags,
         }
 
@@ -540,10 +572,18 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             raise HTTPException(status_code=400, detail="Input source image is required.")
 
         mask_im = _decode_data_url(req.mask_image) if (req.mode == "inpaint" and req.mask_image) else None
+        sketch_im = (
+            _decode_data_url(req.sketch_image)
+            if (req.mode == "inpaint_sketch" and req.sketch_image)
+            else None
+        )
 
         p = Img2ImgParams(
             init_image=init_im,
             mask_image=mask_im,
+            sketch_image=sketch_im,
+            sketch_alpha=float(req.sketch_alpha),
+            sketch_inpaint_only=bool(req.sketch_inpaint_only),
             mask_blur=float(req.mask_blur),
             inpaint_mask_invert=bool(req.inpaint_mask_invert),
             inpainting_fill=int(req.inpainting_fill),

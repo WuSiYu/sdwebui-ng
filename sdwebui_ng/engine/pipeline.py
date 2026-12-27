@@ -103,6 +103,7 @@ class Txt2ImgParams:
     hr_resize_x: int = 0
     hr_resize_y: int = 0
     denoising_strength: float = 0.8
+    randn_source: str | None = None
     save_images: bool = True
 
 
@@ -110,6 +111,9 @@ class Txt2ImgParams:
 class Img2ImgParams:
     init_image: Image.Image | None = None
     mask_image: Image.Image | None = None
+    sketch_image: Image.Image | None = None  # RGBA colored paint stroke layer for Inpaint Sketch / Sketch
+    sketch_alpha: float = 0.85  # Paint layer opacity blended into init_image (1.0 = solid paint)
+    sketch_inpaint_only: bool = True  # True = Inpaint Sketch (auto-mask painted strokes), False = whole-image Sketch
     mask_blur: float = 4.0
     inpaint_mask_invert: bool = False
     inpainting_fill: int = 1  # 0=fill, 1=original, 2=latent noise, 3=latent nothing
@@ -132,6 +136,7 @@ class Img2ImgParams:
     batch_count: int = 1
     batch_size: int = 1
     clip_skip: int | None = None
+    randn_source: str | None = None
     save_images: bool = True
 
 
@@ -590,12 +595,13 @@ class SDXLPipelineManager:
                     iter_seeds = [base_seed + it * b_size + bi for bi in range(b_size)]
                     iter_subseeds = [base_subseed + it * b_size + bi for bi in range(b_size)] if base_subseed >= 0 else None
                     ensd = self.opts.eta_noise_seed_delta if spec.uses_ensd else 0
+                    eff_rng_src = (p.randn_source or self.opts.randn_source or "NV").upper()
 
                     rng = ImageRNG(
                         (4, h_lat, w_lat),
                         iter_seeds,
                         device=self.device,
-                        randn_source=self.opts.randn_source,
+                        randn_source=eff_rng_src,
                         subseeds=iter_subseeds,
                         subseed_strength=p.subseed_strength,
                         seed_resize_from_h=p.seed_resize_from_h,
@@ -744,7 +750,7 @@ class SDXLPipelineManager:
                             (4, samples.shape[2], samples.shape[3]),
                             iter_seeds,
                             device=self.device,
-                            randn_source=self.opts.randn_source,
+                            randn_source=eff_rng_src,
                             subseeds=iter_subseeds,
                             subseed_strength=p.subseed_strength,
                             seed_resize_from_h=p.seed_resize_from_h,
@@ -844,6 +850,7 @@ class SDXLPipelineManager:
                             vae_name=bundle.vae_name,
                             vae_hash=bundle.vae_shorthash,
                             lora_hashes=lora_hashes,
+                            rng_source=eff_rng_src,
                         )
                         for s_val in iter_seeds
                     ]
@@ -961,7 +968,7 @@ class SDXLPipelineManager:
             timings: dict[str, float] = {}
             n_iter_init = max(1, int(p.batch_count))
             b_size_init = max(1, int(p.batch_size))
-            has_mask = p.mask_image is not None
+            has_mask = p.mask_image is not None or (p.sketch_image is not None and p.sketch_inpaint_only)
             self.state.job_id += 1
             self.state.stream_entries = []
             self.state.total_images = n_iter_init * b_size_init
@@ -991,15 +998,38 @@ class SDXLPipelineManager:
                 h_lat = max(8, p.height) // 8
                 w_px, h_px = w_lat * 8, h_lat * 8
 
-                orig_rgb = p.init_image.convert("RGB")
+                clean_orig_rgb = p.init_image.convert("RGB")
+                vae_orig_rgb = clean_orig_rgb
+                eff_mask_pil = p.mask_image
+
+                if p.sketch_image is not None:
+                    sk_rgba = p.sketch_image.convert("RGBA")
+                    if sk_rgba.size != clean_orig_rgb.size:
+                        sk_rgba = sk_rgba.resize(clean_orig_rgb.size, resample=Image.Resampling.BILINEAR)
+                    sk_np = np.asarray(sk_rgba, dtype=np.float32)
+                    sk_a = sk_np[:, :, 3:4] / 255.0
+                    if float(sk_a.max()) > 0.02:
+                        blend_w = np.clip(float(p.sketch_alpha), 0.0, 1.0) * sk_a
+                        base_np = np.asarray(clean_orig_rgb, dtype=np.float32)
+                        painted_np = np.clip(base_np * (1.0 - blend_w) + sk_np[:, :, :3] * blend_w, 0.0, 255.0).astype(
+                            np.uint8
+                        )
+                        vae_orig_rgb = Image.fromarray(painted_np, mode="RGB")
+                        if p.sketch_inpaint_only and eff_mask_pil is None:
+                            eff_mask_pil = Image.fromarray(((sk_np[:, :, 3] > 12).astype(np.uint8) * 255), mode="L")
+                    elif p.sketch_inpaint_only and eff_mask_pil is None:
+                        has_mask = False
+
+                orig_rgb = clean_orig_rgb if (has_mask and p.sketch_inpaint_only) else vae_orig_rgb
                 crop_box: tuple[int, int, int, int] | None = None
                 full_blurred_mask: Image.Image | None = None
                 work_mask_pil: Image.Image | None = None
+                clean_work_rgb: Image.Image | None = None
 
-                if has_mask:
-                    raw_m = p.mask_image.convert("L")
-                    if raw_m.size != orig_rgb.size:
-                        raw_m = raw_m.resize(orig_rgb.size, resample=Image.Resampling.NEAREST)
+                if has_mask and eff_mask_pil is not None:
+                    raw_m = eff_mask_pil.convert("L")
+                    if raw_m.size != clean_orig_rgb.size:
+                        raw_m = raw_m.resize(clean_orig_rgb.size, resample=Image.Resampling.NEAREST)
                     if p.inpaint_mask_invert:
                         raw_m = Image.fromarray(255 - np.asarray(raw_m, dtype=np.uint8), mode="L")
                     full_blurred_mask = (
@@ -1011,6 +1041,8 @@ class SDXLPipelineManager:
                     if np.asarray(full_blurred_mask, dtype=np.uint8).max() == 0:
                         has_mask = False
                         full_blurred_mask = None
+                else:
+                    has_mask = False
 
                 if has_mask and full_blurred_mask is not None:
                     if p.inpaint_full_res:
@@ -1021,22 +1053,33 @@ class SDXLPipelineManager:
                             target_h=h_px,
                         )
                     if crop_box is not None:
-                        cx1, cy1, cx2, cy2 = crop_box
-                        work_src_rgb = orig_rgb.crop(crop_box).resize((w_px, h_px), resample=Image.Resampling.LANCZOS)
+                        work_src_rgb = vae_orig_rgb.crop(crop_box).resize((w_px, h_px), resample=Image.Resampling.LANCZOS)
                         work_mask_pil = full_blurred_mask.crop(crop_box).resize((w_px, h_px), resample=Image.Resampling.BILINEAR)
                     else:
                         work_src_rgb = resize_pil_a1111(
-                            orig_rgb,
+                            vae_orig_rgb,
                             w_px,
                             h_px,
                             resize_mode=p.resize_mode,
                             upscaler_name="Lanczos",
                             models_dir=self.opts.models_dir,
                         )
+                        clean_work_rgb = (
+                            work_src_rgb
+                            if vae_orig_rgb is clean_orig_rgb
+                            else resize_pil_a1111(
+                                clean_orig_rgb,
+                                w_px,
+                                h_px,
+                                resize_mode=p.resize_mode,
+                                upscaler_name="Lanczos",
+                                models_dir=self.opts.models_dir,
+                            )
+                        )
                         work_mask_pil = full_blurred_mask.resize((w_px, h_px), resample=Image.Resampling.BILINEAR)
                 else:
                     work_src_rgb = resize_pil_a1111(
-                        orig_rgb,
+                        vae_orig_rgb,
                         w_px,
                         h_px,
                         resize_mode=p.resize_mode,
@@ -1116,12 +1159,13 @@ class SDXLPipelineManager:
                     iter_seeds = [base_seed + it * b_size + bi for bi in range(b_size)]
                     iter_subseeds = [base_subseed + it * b_size + bi for bi in range(b_size)] if base_subseed >= 0 else None
                     ensd = self.opts.eta_noise_seed_delta if spec.uses_ensd else 0
+                    eff_rng_src = (p.randn_source or self.opts.randn_source or "NV").upper()
 
                     rng = ImageRNG(
                         (4, h_lat, w_lat),
                         iter_seeds,
                         device=self.device,
-                        randn_source=self.opts.randn_source,
+                        randn_source=eff_rng_src,
                         subseeds=iter_subseeds,
                         subseed_strength=p.subseed_strength,
                         eta_noise_seed_delta=ensd,
@@ -1254,6 +1298,7 @@ class SDXLPipelineManager:
                             vae_name=bundle.vae_name,
                             vae_hash=bundle.vae_shorthash,
                             lora_hashes=lora_hashes,
+                            rng_source=eff_rng_src,
                         )
                         for s_val in iter_seeds
                     ]
@@ -1280,7 +1325,7 @@ class SDXLPipelineManager:
                                 full_canvas.paste(patch, (cx1, cy1), mask=patch_mask)
                                 fin_im = full_canvas
                             else:
-                                fin_im = Image.composite(dec_im, work_src_rgb, work_mask_pil)
+                                fin_im = Image.composite(dec_im, clean_work_rgb or work_src_rgb, work_mask_pil)
 
                             info_s = iter_infos[idx_im]
                             if self.opts.enable_pnginfo:

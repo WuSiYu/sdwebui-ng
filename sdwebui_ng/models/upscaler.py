@@ -5,9 +5,12 @@ DAT, HAT, and ScuNET via `spandrel` + RTX 5090 2D Cosine-Feathered Tiled Executi
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import threading
 from typing import Any
 
+import httpx
 import numpy as np
 from PIL import Image
 import spandrel
@@ -15,7 +18,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from sdwebui_ng.config import GLOBAL_OPTS
+from sdwebui_ng.config import GLOBAL_OPTS, WORKSPACE_ROOT
 from sdwebui_ng.hardware import get_hardware_profile
 
 # Exact A1111 shared.py latent_upscale_modes
@@ -32,16 +35,69 @@ BUILTIN_INTERP_UPSCALERS = ["Lanczos", "Bicubic", "Nearest"]
 MODEL_SUBDIRS = ("SwinIR", "Swin2SR", "RealESRGAN", "ESRGAN", "DAT", "HAT", "ScuNET")
 DEFAULT_PIXEL_UPSCALER = "SwinIR_4x.v2"
 
+# Official GitHub Release auto-download specs (downloaded on-demand on first actual invocation)
+BUILTIN_AUTO_UPSCALERS: dict[str, dict[str, Any]] = {
+    "SwinIR_4x.v2": {
+        "subdir": "SwinIR",
+        "filename": "SwinIR_4x.v2.pth",
+        "url": "https://github.com/mv-lab/swin2sr/releases/download/v0.0.1/Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR.pth",
+        "min_bytes": 40_000_000,
+    },
+    "SwinIR_4x": {
+        "subdir": "SwinIR",
+        "filename": "SwinIR_4x.pth",
+        "url": "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFOWMFC_s64w8_SwinIR-L_x4_GAN.pth",
+        "min_bytes": 100_000_000,
+    },
+    "R-ESRGAN 4x+": {
+        "subdir": "RealESRGAN",
+        "filename": "RealESRGAN_x4plus.pth",
+        "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+        "min_bytes": 60_000_000,
+    },
+    "R-ESRGAN 4x+ Anime6B": {
+        "subdir": "RealESRGAN",
+        "filename": "RealESRGAN_x4plus_anime_6B.pth",
+        "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
+        "min_bytes": 15_000_000,
+    },
+}
+
 UPSCALER_ALIASES: dict[str, list[str]] = {
     "SwinIR_4x.v2": ["SwinIR_4x.v2.pth", "Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR.pth"],
     "SwinIR v2": ["SwinIR_4x.v2.pth", "Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR.pth"],
-    "SwinIR 4x v2": ["SwinIR_4x.v2.pth"],
-    "Swin2SR": ["SwinIR_4x.v2.pth"],
+    "SwinIR 4x v2": ["SwinIR_4x.v2.pth", "Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR.pth"],
+    "Swin2SR": ["SwinIR_4x.v2.pth", "Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR.pth"],
+    "Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR": ["SwinIR_4x.v2.pth", "Swin2SR_RealWorldSR_X4_64_BSRGAN_PSNR.pth"],
     "SwinIR_4x": ["SwinIR_4x.pth", "003_realSR_BSRGAN_DFOWMFC_s64w8_SwinIR-L_x4_GAN.pth"],
     "SwinIR 4x": ["SwinIR_4x.pth", "003_realSR_BSRGAN_DFOWMFC_s64w8_SwinIR-L_x4_GAN.pth"],
+    "003_realSR_BSRGAN_DFOWMFC_s64w8_SwinIR-L_x4_GAN": [
+        "SwinIR_4x.pth",
+        "003_realSR_BSRGAN_DFOWMFC_s64w8_SwinIR-L_x4_GAN.pth",
+    ],
     "R-ESRGAN 4x+": ["RealESRGAN_x4plus.pth", "R-ESRGAN 4x+.pth"],
+    "RealESRGAN_x4plus": ["RealESRGAN_x4plus.pth", "R-ESRGAN 4x+.pth"],
     "R-ESRGAN 4x+ Anime6B": ["RealESRGAN_x4plus_anime_6B.pth", "R-ESRGAN 4x+ Anime6B.pth"],
+    "RealESRGAN_x4plus_anime_6B": ["RealESRGAN_x4plus_anime_6B.pth", "R-ESRGAN 4x+ Anime6B.pth"],
 }
+
+_ALIAS_TO_CANONICAL: dict[str, str] = {
+    "swinir_4x.v2": "SwinIR_4x.v2",
+    "swinir v2": "SwinIR_4x.v2",
+    "swinir 4x v2": "SwinIR_4x.v2",
+    "swin2sr": "SwinIR_4x.v2",
+    "swin2sr_realworldsr_x4_64_bsrgan_psnr": "SwinIR_4x.v2",
+    "swinir_4x": "SwinIR_4x",
+    "swinir 4x": "SwinIR_4x",
+    "003_realsr_bsrgan_dfowmfc_s64w8_swinir-l_x4_gan": "SwinIR_4x",
+    "r-esrgan 4x+": "R-ESRGAN 4x+",
+    "realesrgan_x4plus": "R-ESRGAN 4x+",
+    "r-esrgan 4x+ anime6b": "R-ESRGAN 4x+ Anime6B",
+    "realesrgan_x4plus_anime_6b": "R-ESRGAN 4x+ Anime6B",
+}
+
+_DOWNLOAD_LOCK = threading.Lock()
+_FALLBACK_UPSCALER_CACHE = WORKSPACE_ROOT / ".cache" / "upscalers"
 
 _SPANDREL_CACHE: dict[str, spandrel.ImageModelDescriptor[Any]] = {}
 _FEATHER_CACHE: dict[tuple[int, int, int, str, torch.dtype], torch.Tensor] = {}
@@ -69,17 +125,22 @@ def upscale_latent(
 
 def discover_upscaler_files(models_dir: str | Path) -> dict[str, Path]:
     """Discovers all neural upscaler weights across SwinIR / ESRGAN / RealESRGAN / DAT / ScuNET."""
-    mdir = Path(models_dir)
+    roots = [Path(models_dir)]
+    if _FALLBACK_UPSCALER_CACHE.is_dir():
+        roots.append(_FALLBACK_UPSCALER_CACHE)
     found: dict[str, Path] = {}
-    for sub in MODEL_SUBDIRS:
-        d = mdir / sub
-        if not d.is_dir():
-            continue
-        for ext in ("*.pth", "*.pt", "*.safetensors"):
-            for p in sorted(d.glob(ext)):
-                stem = p.stem
-                if stem not in found:
-                    found[stem] = p
+    for mdir in roots:
+        for sub in MODEL_SUBDIRS:
+            d = mdir / sub
+            if not d.is_dir():
+                continue
+            for ext in ("*.pth", "*.pt", "*.safetensors"):
+                for p in sorted(d.glob(ext)):
+                    if not p.is_file():
+                        continue
+                    stem = p.stem
+                    if stem not in found:
+                        found[stem] = p
 
     # Place SwinIR_4x.v2 first if available!
     ordered: dict[str, Path] = {}
@@ -92,12 +153,18 @@ def discover_upscaler_files(models_dir: str | Path) -> dict[str, Path]:
 
 
 def list_available_upscalers(models_dir: str | Path) -> list[str]:
-    """Returns full list of Latent + Neural (SwinIR v2 first!) + Classical interpolation upscalers."""
+    """Returns full list of Latent + Built-in Auto-Download Neural + Custom Local + Classical upscalers."""
     discovered = list(discover_upscaler_files(models_dir).keys())
     names: list[str] = list(LATENT_UPSCALE_MODES.keys())
+    # Always expose the 4 built-in auto-download neural upscalers (SwinIR v2 first!)
+    for builtin_name in BUILTIN_AUTO_UPSCALERS:
+        if builtin_name not in names:
+            names.append(builtin_name)
+    # Append any additional custom user-placed upscalers (skipping raw stems already covered by canonical built-ins)
     for u in discovered:
-        if u not in names:
-            names.append(u)
+        canon = _ALIAS_TO_CANONICAL.get(u.lower(), u)
+        if canon not in names:
+            names.append(canon)
     for b in BUILTIN_INTERP_UPSCALERS:
         if b not in names:
             names.append(b)
@@ -113,16 +180,97 @@ def resolve_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
     if upscaler_name.lower() in low_map:
         return low_map[upscaler_name.lower()]
 
+    canon = _ALIAS_TO_CANONICAL.get(upscaler_name.lower(), upscaler_name)
     candidates = UPSCALER_ALIASES.get(
-        upscaler_name,
-        [f"{upscaler_name}.pth", f"{upscaler_name}.pt", f"{upscaler_name}.safetensors"],
+        canon,
+        UPSCALER_ALIASES.get(
+            upscaler_name,
+            [f"{upscaler_name}.pth", f"{upscaler_name}.pt", f"{upscaler_name}.safetensors"],
+        ),
     )
-    for sub in MODEL_SUBDIRS:
-        for fn in candidates:
-            p = models_dir / sub / fn
-            if p.is_file():
-                return p
+    roots = [models_dir, _FALLBACK_UPSCALER_CACHE]
+    for root in roots:
+        for sub in MODEL_SUBDIRS:
+            for fn in candidates:
+                p = root / sub / fn
+                if p.is_file():
+                    return p
     return None
+
+
+def ensure_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
+    """Resolves a local upscaler file, or downloads built-in weights atomically on first use."""
+    existing = resolve_upscaler_path(upscaler_name, models_dir)
+    if existing is not None:
+        return existing
+
+    canon = _ALIAS_TO_CANONICAL.get(upscaler_name.lower(), upscaler_name)
+    spec = BUILTIN_AUTO_UPSCALERS.get(canon)
+    if spec is None:
+        return None
+
+    with _DOWNLOAD_LOCK:
+        # Re-check inside lock in case a concurrent thread just finished downloading it
+        existing = resolve_upscaler_path(upscaler_name, models_dir)
+        if existing is not None:
+            return existing
+
+        subdir = str(spec["subdir"])
+        filename = str(spec["filename"])
+        url = str(spec["url"])
+        min_bytes = int(spec.get("min_bytes", 1_000_000))
+
+        target_dir = models_dir / subdir
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            probe = target_dir / f".{filename}.write_test.{os.getpid()}"
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError:
+            target_dir = _FALLBACK_UPSCALER_CACHE / subdir
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+        dst_path = target_dir / filename
+        part_path = target_dir / f".{filename}.part.{os.getpid()}"
+        print(f"[sdwebui-ng] Auto-downloading upscaler '{canon}' -> {dst_path}")
+        try:
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(120.0, connect=20.0)) as client:
+                with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("Content-Length", 0))
+                    pbar = tqdm(
+                        total=total if total > 0 else None,
+                        desc=f"Download {canon}",
+                        unit="B",
+                        unit_scale=True,
+                        unit_divisor=1024,
+                        dynamic_ncols=True,
+                        disable=not GLOBAL_OPTS.show_tqdm,
+                    )
+                    written = 0
+                    try:
+                        with open(part_path, "wb") as fp:
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                if chunk:
+                                    fp.write(chunk)
+                                    written += len(chunk)
+                                    pbar.update(len(chunk))
+                    finally:
+                        pbar.close()
+
+            if written < min_bytes:
+                raise IOError(f"Downloaded file truncated ({written} bytes < expected {min_bytes} bytes)")
+            os.replace(part_path, dst_path)
+            print(f"[sdwebui-ng] Saved upscaler '{canon}' ({written / (1024**2):.1f} MB)")
+            return dst_path
+        except Exception as exc:
+            print(f"[sdwebui-ng] Warning: auto-download of '{canon}' failed ({exc}); falling back to Lanczos.")
+            try:
+                if part_path.exists():
+                    part_path.unlink()
+            except OSError:
+                pass
+            return None
 
 
 def _get_2d_feather_window(
@@ -181,7 +329,7 @@ def upscale_pil_neural(
     tile_overlap: int = 32,
 ) -> Image.Image | None:
     """Runs SwinIR v2 (Swin2SR) / SwinIR / ESRGAN / DAT with seamless 2D cosine-feathered tiling."""
-    weight_path = resolve_upscaler_path(upscaler_name, models_dir)
+    weight_path = ensure_upscaler_path(upscaler_name, models_dir)
     if weight_path is None:
         return None
 

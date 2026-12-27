@@ -1,20 +1,41 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Brush, Eraser, Hand, Maximize, Trash2, Undo2, Upload } from "lucide-react";
+import { Brush, Eraser, Hand, Maximize, Pipette, Trash2, Undo2, Upload } from "lucide-react";
 import { useI18n } from "../i18n";
 
+const QUICK_SWATCHES = [
+  "#ffffff",
+  "#18181b",
+  "#f5cdb0",
+  "#ef4444",
+  "#f59e0b",
+  "#22c55e",
+  "#3b82f6",
+  "#a855f7",
+];
+
 interface InpaintCanvasProps {
+  canvasMode?: "mask" | "color_sketch";
+  sketchAlpha?: number;
+  onSketchAlphaChange?: (alpha: number) => void;
   backgroundUrl: string | null;
   onBackgroundUpload: (dataUrl: string, width: number, height: number) => void;
   onMaskChange: (binaryMaskDataUrl: string | null) => void;
+  onSketchChange?: (rgbaOverlayDataUrl: string | null) => void;
 }
 
 export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
+  canvasMode = "mask",
+  sketchAlpha = 0.85,
+  onSketchAlphaChange,
   backgroundUrl,
   onBackgroundUpload,
   onMaskChange,
+  onSketchChange,
 }) => {
   const { t } = useI18n();
-  const [tool, setTool] = useState<"brush" | "eraser" | "pan">("brush");
+  const isColorSketch = canvasMode === "color_sketch";
+  const [tool, setTool] = useState<"brush" | "eraser" | "eyedropper" | "pan">("brush");
+  const [brushColor, setBrushColor] = useState("#3b82f6");
   const [brushSize, setBrushSize] = useState(48);
   const [maskOpacity, setMaskOpacity] = useState(55);
   const [imgDim, setImgDim] = useState({ w: 0, h: 0 });
@@ -33,9 +54,14 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
   toolRef.current = tool;
   const brushRef = useRef(brushSize);
   brushRef.current = brushSize;
+  const colorRef = useRef(brushColor);
+  colorRef.current = brushColor;
+  const modeRef = useRef(canvasMode);
+  modeRef.current = canvasMode;
 
   const undoStackRef = useRef<ImageData[]>([]);
   const loadedUrlRef = useRef<string | null>(null);
+  const prevModeRef = useRef(canvasMode);
 
   const fitToViewport = useCallback((w: number, h: number) => {
     const vp = viewportRef.current;
@@ -51,16 +77,33 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
     });
   }, []);
 
-  const exportBinaryMask = useCallback(() => {
+  const exportOverlay = useCallback(() => {
     const { w, h } = dimRef.current;
     const mCanvas = maskCanvasRef.current;
     if (!w || !h || !mCanvas) {
-      onMaskChange(null);
+      if (modeRef.current === "color_sketch") {
+        onSketchChange?.(null);
+      } else {
+        onMaskChange(null);
+      }
       return;
     }
     const mCtx = mCanvas.getContext("2d", { willReadFrequently: true });
     if (!mCtx) return;
     const src = mCtx.getImageData(0, 0, w, h).data;
+
+    if (modeRef.current === "color_sketch") {
+      let anyStroke = false;
+      for (let i = 3; i < src.length; i += 4) {
+        if (src[i] > 12) {
+          anyStroke = true;
+          break;
+        }
+      }
+      onSketchChange?.(anyStroke ? mCanvas.toDataURL("image/png") : null);
+      return;
+    }
+
     const bin = document.createElement("canvas");
     bin.width = w;
     bin.height = h;
@@ -83,7 +126,23 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
     }
     bCtx.putImageData(outImg, 0, 0);
     onMaskChange(bin.toDataURL("image/png"));
-  }, [onMaskChange]);
+  }, [onMaskChange, onSketchChange]);
+
+  // Clear incompatible layer when switching between monochrome mask and RGB color sketch
+  useEffect(() => {
+    if (prevModeRef.current === canvasMode) return;
+    prevModeRef.current = canvasMode;
+    if (canvasMode === "mask" && toolRef.current === "eyedropper") {
+      setTool("brush");
+    }
+    const { w, h } = dimRef.current;
+    if (w && h && maskCanvasRef.current) {
+      maskCanvasRef.current.getContext("2d")?.clearRect(0, 0, w, h);
+    }
+    undoStackRef.current = [];
+    onMaskChange(null);
+    onSketchChange?.(null);
+  }, [canvasMode, onMaskChange, onSketchChange]);
 
   const pushUndo = useCallback(() => {
     const { w, h } = dimRef.current;
@@ -91,6 +150,39 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
     if (!w || !h || !mCtx) return;
     if (undoStackRef.current.length >= 12) undoStackRef.current.shift();
     undoStackRef.current.push(mCtx.getImageData(0, 0, w, h));
+  }, []);
+
+  const pickColorAt = useCallback((pt: { x: number; y: number }) => {
+    const { w, h } = dimRef.current;
+    if (!w || !h) return;
+    const ix = Math.min(w - 1, Math.max(0, Math.round(pt.x)));
+    const iy = Math.min(h - 1, Math.max(0, Math.round(pt.y)));
+    const mCtx = maskCanvasRef.current?.getContext("2d", { willReadFrequently: true });
+    const bCtx = bgCanvasRef.current?.getContext("2d", { willReadFrequently: true });
+    let r = 59;
+    let g = 130;
+    let b = 246;
+    if (mCtx) {
+      const mp = mCtx.getImageData(ix, iy, 1, 1).data;
+      if (mp[3] > 180) {
+        r = mp[0];
+        g = mp[1];
+        b = mp[2];
+        const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+        setBrushColor(hex);
+        setTool("brush");
+        return;
+      }
+    }
+    if (bCtx) {
+      const bp = bCtx.getImageData(ix, iy, 1, 1).data;
+      r = bp[0];
+      g = bp[1];
+      b = bp[2];
+    }
+    const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    setBrushColor(hex);
+    setTool("brush");
   }, []);
 
   const paintSegment = useCallback((p0: { x: number; y: number }, p1: { x: number; y: number }) => {
@@ -106,7 +198,7 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       mCtx.strokeStyle = "rgba(0,0,0,1)";
     } else {
       mCtx.globalCompositeOperation = "source-over";
-      mCtx.strokeStyle = "#1a73e8";
+      mCtx.strokeStyle = modeRef.current === "color_sketch" ? colorRef.current : "#1a73e8";
     }
     mCtx.beginPath();
     mCtx.moveTo(p0.x, p0.y);
@@ -140,18 +232,19 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
         bgCanvasRef.current.height = h;
         maskCanvasRef.current.width = w;
         maskCanvasRef.current.height = h;
-        const bCtx = bgCanvasRef.current.getContext("2d");
-        const mCtx = maskCanvasRef.current.getContext("2d");
+        const bCtx = bgCanvasRef.current.getContext("2d", { willReadFrequently: true });
+        const mCtx = maskCanvasRef.current.getContext("2d", { willReadFrequently: true });
         bCtx?.clearRect(0, 0, w, h);
         bCtx?.drawImage(im, 0, 0);
         mCtx?.clearRect(0, 0, w, h);
       }
       undoStackRef.current = [];
       onMaskChange(null);
+      onSketchChange?.(null);
       requestAnimationFrame(() => fitToViewport(w, h));
     };
     im.src = backgroundUrl;
-  }, [backgroundUrl, fitToViewport, onMaskChange]);
+  }, [backgroundUrl, fitToViewport, onMaskChange, onSketchChange]);
 
   useEffect(() => {
     const vp = viewportRef.current;
@@ -197,6 +290,10 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       }
       if (e.button !== 0) return;
       e.preventDefault();
+      if (toolRef.current === "eyedropper") {
+        pickColorAt(clientToImage(e.clientX, e.clientY));
+        return;
+      }
       pushUndo();
       drawing = true;
       lastPt = clientToImage(e.clientX, e.clientY);
@@ -219,7 +316,7 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       if (drawing) {
         drawing = false;
         lastPt = null;
-        exportBinaryMask();
+        exportOverlay();
       }
       panning = false;
       panStart = null;
@@ -254,14 +351,18 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       }
 
       if (e.touches.length === 1) {
-        const t = e.touches[0];
+        const t0 = e.touches[0];
         if (toolRef.current === "pan") {
           panning = true;
-          panStart = { x: t.clientX - viewRef.current.x, y: t.clientY - viewRef.current.y };
+          panStart = { x: t0.clientX - viewRef.current.x, y: t0.clientY - viewRef.current.y };
           return;
         }
-        const sx = t.clientX;
-        const sy = t.clientY;
+        if (toolRef.current === "eyedropper") {
+          pickColorAt(clientToImage(t0.clientX, t0.clientY));
+          return;
+        }
+        const sx = t0.clientX;
+        const sy = t0.clientY;
         pendingTimer = window.setTimeout(() => {
           pendingTimer = null;
           pushUndo();
@@ -290,10 +391,10 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       }
 
       if (e.touches.length === 1) {
-        const t = e.touches[0];
+        const t0 = e.touches[0];
         if (panning && panStart) {
           const ps = panStart;
-          setView((prev) => ({ ...prev, x: t.clientX - ps.x, y: t.clientY - ps.y }));
+          setView((prev) => ({ ...prev, x: t0.clientX - ps.x, y: t0.clientY - ps.y }));
           return;
         }
         if (pendingTimer !== null) {
@@ -301,10 +402,10 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
           pendingTimer = null;
           pushUndo();
           drawing = true;
-          lastPt = clientToImage(t.clientX, t.clientY);
+          lastPt = clientToImage(t0.clientX, t0.clientY);
         }
         if (drawing && lastPt) {
-          const pt = clientToImage(t.clientX, t.clientY);
+          const pt = clientToImage(t0.clientX, t0.clientY);
           paintSegment(lastPt, pt);
           lastPt = pt;
         }
@@ -315,18 +416,22 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       if (pendingTimer !== null) {
         window.clearTimeout(pendingTimer);
         pendingTimer = null;
-        if (e.changedTouches.length === 1 && toolRef.current !== "pan") {
+        if (
+          e.changedTouches.length === 1 &&
+          toolRef.current !== "pan" &&
+          toolRef.current !== "eyedropper"
+        ) {
           pushUndo();
           const ct = e.changedTouches[0];
           const pt = clientToImage(ct.clientX, ct.clientY);
           paintSegment(pt, pt);
-          exportBinaryMask();
+          exportOverlay();
         }
       }
       if (drawing && e.touches.length === 0) {
         drawing = false;
         lastPt = null;
-        exportBinaryMask();
+        exportOverlay();
       }
       if (e.touches.length < 2) pinch = null;
       if (e.touches.length === 0) {
@@ -351,14 +456,14 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       vp.removeEventListener("touchmove", onTouchMove);
       vp.removeEventListener("touchend", onTouchEnd);
     };
-  }, [clientToImage, exportBinaryMask, paintSegment, pushUndo]);
+  }, [clientToImage, exportOverlay, paintSegment, pickColorAt, pushUndo]);
 
   const handleUndo = () => {
     if (!imgDim.w || undoStackRef.current.length === 0) return;
     const prev = undoStackRef.current.pop();
     if (prev) {
       maskCanvasRef.current?.getContext("2d")?.putImageData(prev, 0, 0);
-      exportBinaryMask();
+      exportOverlay();
     }
   };
 
@@ -367,11 +472,27 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
     pushUndo();
     maskCanvasRef.current?.getContext("2d")?.clearRect(0, 0, imgDim.w, imgDim.h);
     onMaskChange(null);
+    onSketchChange?.(null);
   };
+
+  const toolItems = isColorSketch
+    ? ([
+        ["brush", t("画笔", "Brush"), Brush],
+        ["eyedropper", t("吸管", "Pick"), Pipette],
+        ["eraser", t("橡皮", "Eraser"), Eraser],
+        ["pan", t("拖动", "Pan"), Hand],
+      ] as const)
+    : ([
+        ["brush", t("画笔", "Brush"), Brush],
+        ["eraser", t("橡皮", "Eraser"), Eraser],
+        ["pan", t("拖动", "Pan"), Hand],
+      ] as const);
+
+  const effOverlayOpacity = isColorSketch ? Math.min(1, Math.max(0.08, sketchAlpha)) : maskOpacity / 100;
 
   return (
     <div className="rounded-2xl border border-[#e6e8ee] dark:border-[#242936] bg-white dark:bg-[#14171f] overflow-hidden select-none">
-      {/* Monochrome Vector Toolbar */}
+      {/* Primary Monochrome Vector Toolbar */}
       <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 bg-[#f8f9fa] dark:bg-[#181c25] border-b border-[#e6e8ee] dark:border-[#242936]">
         <button
           type="button"
@@ -405,13 +526,7 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
         />
 
         <div className="inline-flex items-center rounded-lg bg-gray-200/70 dark:bg-black/30 p-0.5">
-          {(
-            [
-              ["brush", t("画笔", "Brush"), Brush],
-              ["eraser", t("橡皮", "Eraser"), Eraser],
-              ["pan", t("拖动", "Pan"), Hand],
-            ] as const
-          ).map(([id, label, Icon]) => (
+          {toolItems.map(([id, label, Icon]) => (
             <button
               key={id}
               type="button"
@@ -441,7 +556,7 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
           type="button"
           onClick={handleClear}
           className="inline-flex items-center gap-1 h-8 px-2 rounded-lg hover:bg-gray-200/60 dark:hover:bg-white/8 text-xs text-gray-600 dark:text-gray-300 transition cursor-pointer"
-          title={t("清空蒙版", "Clear mask")}
+          title={t("清空笔触", "Clear strokes")}
         >
           <Trash2 className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">{t("清空", "Clear")}</span>
@@ -468,22 +583,91 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
             onChange={(e) => setBrushSize(Number(e.target.value))}
             className="agy-range w-20"
           />
-          <span className="hidden sm:inline ml-1">{t("透明度", "Opacity")}</span>
-          <input
-            type="range"
-            min={20}
-            max={90}
-            value={maskOpacity}
-            onChange={(e) => setMaskOpacity(Number(e.target.value))}
-            className="agy-range w-14 hidden sm:block"
-          />
+          {!isColorSketch && (
+            <>
+              <span className="hidden sm:inline ml-1">{t("透明度", "Opacity")}</span>
+              <input
+                type="range"
+                min={20}
+                max={90}
+                value={maskOpacity}
+                onChange={(e) => setMaskOpacity(Number(e.target.value))}
+                className="agy-range w-14 hidden sm:block"
+              />
+            </>
+          )}
         </div>
       </div>
+
+      {/* Color Sketch Palette & Paint Blending Bar */}
+      {isColorSketch && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[#f4f6f9] dark:bg-[#151922] border-b border-[#e6e8ee] dark:border-[#242936] text-xs">
+          <div className="flex items-center gap-1.5">
+            <label
+              className="relative w-6 h-6 rounded-md border border-gray-300 dark:border-white/20 overflow-hidden shadow-2xs cursor-pointer flex-shrink-0"
+              title={t("自定义画笔颜色", "Custom brush color")}
+            >
+              <span
+                className="block w-full h-full"
+                style={{ backgroundColor: brushColor }}
+              />
+              <input
+                type="color"
+                value={brushColor}
+                onChange={(e) => {
+                  setBrushColor(e.target.value);
+                  if (tool === "eraser" || tool === "pan") setTool("brush");
+                }}
+                className="absolute inset-0 opacity-0 cursor-pointer"
+              />
+            </label>
+            <span className="font-mono text-[11px] text-gray-500 dark:text-gray-400 mr-1">
+              {brushColor.toUpperCase()}
+            </span>
+            <div className="flex items-center gap-1">
+              {QUICK_SWATCHES.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => {
+                    setBrushColor(hex);
+                    if (tool === "eraser" || tool === "pan") setTool("brush");
+                  }}
+                  style={{ backgroundColor: hex }}
+                  className={`w-5 h-5 rounded-full border transition cursor-pointer ${
+                    brushColor.toLowerCase() === hex.toLowerCase()
+                      ? "ring-2 ring-[#1a73e8] border-white dark:border-gray-900 scale-110"
+                      : "border-black/15 dark:border-white/20 hover:scale-105"
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 text-gray-500 dark:text-gray-400 ml-auto">
+            <span>
+              {t("涂色浓度", "Paint opacity")} {Math.round(sketchAlpha * 100)}%
+            </span>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={5}
+              value={Math.round(sketchAlpha * 100)}
+              onChange={(e) => onSketchAlphaChange?.(Number(e.target.value) / 100)}
+              className="agy-range w-24"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Dual-Canvas Touch Stage */}
       <div
         ref={viewportRef}
-        style={{ touchAction: "none" }}
+        style={{
+          touchAction: "none",
+          cursor: tool === "eyedropper" ? "crosshair" : tool === "pan" ? "grab" : "default",
+        }}
         className="relative w-full h-[420px] sm:h-[480px] bg-[#f3f4f6] dark:bg-[#101218] overflow-hidden flex items-center justify-center"
       >
         {!imgDim.w && (
@@ -505,7 +689,7 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
           <canvas ref={bgCanvasRef} className="absolute left-0 top-0 block" />
           <canvas
             ref={maskCanvasRef}
-            style={{ opacity: maskOpacity / 100 }}
+            style={{ opacity: effOverlayOpacity }}
             className="absolute left-0 top-0 block"
           />
         </div>

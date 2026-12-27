@@ -26,6 +26,7 @@ _CORE_PARAM_KEYS = {
     "Hires upscaler",
     "Hires steps",
     "Hires resize",
+    "RNG",
 }
 
 
@@ -193,7 +194,8 @@ def format_infotext(
     vae_name: str | None = None,
     vae_hash: str | None = None,
     lora_hashes: dict[str, str] | None = None,
-    version: str = "sdwebui-ng-v0.1.0",
+    rng_source: str | None = None,
+    version: str = "sdwebui-ng-v0.2.0",
 ) -> str:
     """Formats A1111-identical PNG `parameters` string."""
 
@@ -217,6 +219,8 @@ def format_infotext(
         params.append(("Denoising strength", f"{denoising_strength:g}"))
     if clip_skip and int(clip_skip) > 1:
         params.append(("Clip skip", int(clip_skip)))
+    if rng_source and rng_source.upper() != "GPU":
+        params.append(("RNG", rng_source.upper()))
     if enable_hr:
         if hr_resize_x > 0 or hr_resize_y > 0:
             params.append(("Hires resize", f"{int(hr_resize_x)}x{int(hr_resize_y)}"))

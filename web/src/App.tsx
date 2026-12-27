@@ -208,6 +208,9 @@ export const App: React.FC = () => {
     init_image: null,
     init_path: null,
     mask_image: null,
+    sketch_image: null,
+    sketch_alpha: 0.85,
+    sketch_inpaint_only: true,
     mask_blur: 4,
     inpaint_mask_invert: false,
     inpainting_fill: 1,
@@ -416,8 +419,16 @@ export const App: React.FC = () => {
       );
       if (res.items[0]) setI2iLastSeed(res.items[0].seed);
       setBoot((prev) => (prev ? { ...prev, status: res.status } : prev));
+      const modeTag =
+        i2i.mode === "inpaint_sketch"
+          ? i2i.sketch_inpaint_only
+            ? "Inpaint Sketch"
+            : "Sketch"
+          : i2i.mode === "inpaint"
+          ? "Inpaint"
+          : "img2img";
       setI2iTelemetry(
-        `${i2i.mode === "inpaint" ? "Inpaint" : "img2img"} · ${res.elapsed_sec.toFixed(
+        `${modeTag} · ${res.elapsed_sec.toFixed(
           2
         )}s (${res.items.length}${t("张", " img")}) · Seed ${res.items[0]?.seed ?? i2i.seed}`
       );
@@ -566,7 +577,7 @@ export const App: React.FC = () => {
   // Cross-Workspace Image Routing Helpers
   const loadIntoImg2Img = async (
     src: { url: string; path?: string; infotext?: string },
-    targetMode: "img2img" | "inpaint"
+    targetMode: "img2img" | "inpaint" | "inpaint_sketch"
   ) => {
     let parsed: Record<string, any> = {};
     if (src.infotext) {
@@ -591,6 +602,7 @@ export const App: React.FC = () => {
         init_path: src.path || null,
         init_image: src.path ? null : src.url,
         mask_image: null,
+        sketch_image: null,
       };
     });
     setTab("img2img");
@@ -779,9 +791,18 @@ export const App: React.FC = () => {
             </label>
             <select
               value={boot?.status.preset_id || "exact_fast"}
-              onChange={(e) => handlePresetChange(e.target.value)}
+              onChange={(e) => {
+                if (e.target.value !== "custom") {
+                  handlePresetChange(e.target.value);
+                }
+              }}
               className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs font-medium text-gray-800 dark:text-gray-100 outline-none"
             >
+              {boot?.status.preset_id === "custom" && (
+                <option value="custom" disabled>
+                  {t("自定义 (Custom)", "Custom")}
+                </option>
+              )}
               {(boot?.presets || []).map((pr) => (
                 <option key={pr.id} value={pr.id}>
                   {pr.label}
@@ -789,7 +810,9 @@ export const App: React.FC = () => {
               ))}
             </select>
             <p className="text-[10.5px] text-gray-400 leading-snug pt-0.5">
-              {boot?.presets.find((p) => p.id === boot.status.preset_id)?.subtitle}
+              {boot?.status.preset_id === "custom"
+                ? boot.status.engine_flags.slice(1).join(" · ") || t("自定义加速组合", "Custom acceleration flags")
+                : boot?.presets.find((p) => p.id === boot.status.preset_id)?.subtitle}
             </p>
           </div>
         </div>
@@ -1083,21 +1106,24 @@ export const App: React.FC = () => {
               <div className="max-w-6xl mx-auto space-y-3.5 pb-8">
                 {/* Mode Segmented Pill Bar */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex rounded-xl bg-[#f2f4f7] dark:bg-[#171a23] p-1 border border-[#e6e8ee] dark:border-white/8">
+                  <div className="inline-flex flex-wrap rounded-xl bg-[#f2f4f7] dark:bg-[#171a23] p-1 border border-[#e6e8ee] dark:border-white/8">
                     {(
                       [
                         ["img2img", "sketch", t("图生图", "img2img")],
-                        ["inpaint", "sketch", t("局部重绘", "Inpaint")],
+                        ["inpaint", "sketch", t("蒙版重绘", "Inpaint")],
+                        ["inpaint_sketch", "sketch", t("涂色重绘", "Inpaint Sketch")],
                         ["inpaint", "upload", t("上传蒙版", "Upload Mask")],
                       ] as const
                     ).map(([m, mSrc, label]) => {
-                      const active = i2i.mode === m && (m === "img2img" || i2i.maskSourceMode === mSrc);
+                      const active =
+                        i2i.mode === m &&
+                        (m === "img2img" || m === "inpaint_sketch" || i2i.maskSourceMode === mSrc);
                       return (
                         <button
                           key={label}
                           type="button"
                           onClick={() => setI2i((p) => ({ ...p, mode: m, maskSourceMode: mSrc }))}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                             active
                               ? "bg-white dark:bg-[#252b3b] text-[#1a73e8] dark:text-blue-400 shadow-2xs font-semibold"
                               : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
@@ -1108,14 +1134,36 @@ export const App: React.FC = () => {
                       );
                     })}
                   </div>
+
+                  {i2i.mode === "inpaint_sketch" && (
+                    <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#f8f9fb] dark:bg-[#171a23] border border-[#e6e8ee] dark:border-white/8 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={i2i.sketch_inpaint_only}
+                        onChange={(e) =>
+                          setI2i((p) => ({ ...p, sketch_inpaint_only: e.target.checked }))
+                        }
+                        className="rounded accent-[#1a73e8]"
+                      />
+                      <span>
+                        {t("仅重绘涂色区域", "Mask painted strokes only")}
+                      </span>
+                    </label>
+                  )}
                 </div>
 
                 {/* Source Canvas + Output Stage Two-Column Grid */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                  {/* Left: Source Image or Dual-Canvas Touch Inpaint Painter */}
+                  {/* Left: Source Image or Dual-Canvas Touch Inpaint / Color-Sketch Painter */}
                   <div className="space-y-3">
-                    {i2i.mode === "inpaint" && i2i.maskSourceMode === "sketch" ? (
+                    {(i2i.mode === "inpaint" && i2i.maskSourceMode === "sketch") ||
+                    i2i.mode === "inpaint_sketch" ? (
                       <InpaintCanvas
+                        canvasMode={i2i.mode === "inpaint_sketch" ? "color_sketch" : "mask"}
+                        sketchAlpha={i2i.sketch_alpha}
+                        onSketchAlphaChange={(alpha) =>
+                          setI2i((p) => ({ ...p, sketch_alpha: alpha }))
+                        }
                         backgroundUrl={i2iPreviewUrl}
                         onBackgroundUpload={(dataUrl, w, h) => {
                           setI2iPreviewUrl(dataUrl);
@@ -1125,10 +1173,14 @@ export const App: React.FC = () => {
                             init_image: dataUrl,
                             init_path: null,
                             mask_image: null,
+                            sketch_image: null,
                           }));
                         }}
                         onMaskChange={(maskDataUrl) =>
                           setI2i((p) => ({ ...p, mask_image: maskDataUrl }))
+                        }
+                        onSketchChange={(sketchDataUrl) =>
+                          setI2i((p) => ({ ...p, sketch_image: sketchDataUrl }))
                         }
                       />
                     ) : (
@@ -1161,7 +1213,13 @@ export const App: React.FC = () => {
                                 setI2iNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
                               im.src = url;
                               setI2iPreviewUrl(url);
-                              setI2i((p) => ({ ...p, init_image: url, init_path: null }));
+                              setI2i((p) => ({
+                                ...p,
+                                init_image: url,
+                                init_path: null,
+                                mask_image: null,
+                                sketch_image: null,
+                              }));
                               e.target.value = "";
                             }}
                           />
@@ -1544,6 +1602,7 @@ export const App: React.FC = () => {
             {tab === "settings" && boot && (
               <SettingsView
                 options={boot.options}
+                presets={boot.presets}
                 onSave={async (updates) => {
                   const res = await studioApi.updateOptions(updates);
                   setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));

@@ -32,7 +32,7 @@ class EngineOptions:
     emphasis: str = "Original"  # "Original", "No norm", "Ignore", "None"
     comma_padding_backtrack: int = 20
     enable_prompt_comments: bool = True
-    randn_source: str = "GPU"  # "GPU", "CPU", "NV"
+    randn_source: str = "NV"  # "NV" (Cross-GPU Philox deterministic default), "GPU" (Legacy A1111 SM-bound), "CPU"
     eta_noise_seed_delta: int = 0
     eta_ancestral: float = 1.0
     eta_ddim: float = 0.0

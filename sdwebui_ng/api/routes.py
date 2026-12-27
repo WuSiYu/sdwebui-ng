@@ -122,6 +122,7 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         pm = _pipe()
         sampler = req.sampler_name or req.sampler_index or "DPM++ 2M"
         clip_skip = req.override_settings.get("CLIP_stop_at_last_layers")
+        rng_override = req.override_settings.get("randn_source")
         if "sd_model_checkpoint" in req.override_settings:
             pm.ensure_loaded(str(req.override_settings["sd_model_checkpoint"]))
 
@@ -149,6 +150,7 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             hr_resize_x=req.hr_resize_x,
             hr_resize_y=req.hr_resize_y,
             denoising_strength=req.denoising_strength,
+            randn_source=str(rng_override) if rng_override is not None else None,
             save_images=req.save_images,
         )
         res = pm.txt2img(p)
@@ -185,6 +187,7 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         pm = _pipe()
         sampler = req.sampler_name or req.sampler_index or "DPM++ 2M"
         clip_skip = req.override_settings.get("CLIP_stop_at_last_layers")
+        rng_override = req.override_settings.get("randn_source")
         if "sd_model_checkpoint" in req.override_settings:
             pm.ensure_loaded(str(req.override_settings["sd_model_checkpoint"]))
 
@@ -215,6 +218,7 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             batch_count=req.n_iter,
             batch_size=req.batch_size,
             clip_skip=int(clip_skip) if clip_skip is not None else None,
+            randn_source=str(rng_override) if rng_override is not None else None,
             save_images=req.save_images,
         )
         res = pm.img2img(p)

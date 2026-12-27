@@ -17,6 +17,7 @@ export interface EngineStatus {
   vae_shorthash: string;
   loaded: boolean;
   preset_id: string;
+  rng_preset_id?: string;
   engine_flags: string[];
 }
 
@@ -117,11 +118,14 @@ export interface Txt2ImgState {
 }
 
 export interface Img2ImgState {
-  mode: "img2img" | "inpaint";
+  mode: "img2img" | "inpaint" | "inpaint_sketch";
   maskSourceMode: "sketch" | "upload";
   init_image: string | null;
   init_path: string | null;
   mask_image: string | null;
+  sketch_image: string | null;
+  sketch_alpha: number;
+  sketch_inpaint_only: boolean;
   mask_blur: number;
   inpaint_mask_invert: boolean;
   inpainting_fill: number;

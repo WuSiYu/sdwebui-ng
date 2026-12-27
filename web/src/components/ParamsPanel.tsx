@@ -300,7 +300,8 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
             </div>
           </div>
 
-          {i2i.mode === "inpaint" && (
+          {(i2i.mode === "inpaint" ||
+            (i2i.mode === "inpaint_sketch" && i2i.sketch_inpaint_only)) && (
             <>
               <div>
                 <span className="block text-gray-500 dark:text-gray-400 mb-1">
