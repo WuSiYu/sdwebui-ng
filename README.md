@@ -61,6 +61,7 @@ At startup, `sdwebui-ng` probes compute capability, total VRAM, L2 cache capacit
 - **GPU**: NVIDIA GPU with Compute Capability `>= 7.5` (RTX 20 / 30 / 40 / 50 series, Tesla T4, A10/A4000/A5000/A6000/L40S/H100) and `>= 8 GB` VRAM (`>= 12 GB` recommended)
 - **Driver**: NVIDIA Driver supporting CUDA 12.1+ (`>= 570` recommended for CUDA 12.8 / Blackwell; `>= 535` / `550` LTS drivers are automatically detected by `webui.sh`)
 - **Python**: 3.11 – 3.13 (managed automatically if [`uv`](https://docs.astral.sh/uv/) is installed)
+- **C Toolchain** *(for Triton JIT fused kernels on Linux/WSL2)*: `gcc` (or `clang`) and `python3-dev` (`sudo apt install -y gcc python3-dev` on Ubuntu/Debian; without a C compiler, `sdwebui-ng` automatically falls back to standard PyTorch kernels)
 
 ---
 

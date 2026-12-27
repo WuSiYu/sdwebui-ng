@@ -45,9 +45,14 @@ def create_full_app(preload: bool = True) -> FastAPI:
         print(
             f"[sdwebui-ng] GPU: {hw.device_name}{wsl_tag} ({hw.arch_family} {hw.cc_tag}, "
             f"{hw.vram_total_gb}GB VRAM, {hw.l2_cache_mb}MB L2, {hw.sm_count} SMs) | "
-            f"BF16={hw.supports_bf16} SageINT8={hw.supports_sage_int8} "
+            f"BF16={hw.supports_bf16} Triton={hw.supports_triton_ops} SageINT8={hw.supports_sage_int8} "
             f"FP8={hw.supports_fp8_linear} L2Pin={hw.supports_l2_persistence}"
         )
+        if hw.triton_disabled_reason:
+            print(
+                f"[sdwebui-ng] Warning: Triton fused kernels disabled ({hw.triton_disabled_reason}); "
+                "falling back to PyTorch eager ops. Install toolchain for full speed: sudo apt install -y gcc python3-dev"
+            )
 
     pipe = get_pipeline()
     if preload:

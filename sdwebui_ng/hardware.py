@@ -8,16 +8,48 @@ Tiled VAE thresholds, and CLIP CPU offloading across RTX 40-series, 30-series / 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import sysconfig
 import torch
 
 from sdwebui_ng import is_wsl_environment
 
-try:
-    import triton  # noqa: F401
 
-    HAS_TRITON = True
-except Exception:
-    HAS_TRITON = False
+def _probe_triton_toolchain() -> tuple[bool, str]:
+    """Verifies both `triton` package and the C compiler + `Python.h` headers required by Triton's JIT launcher."""
+    try:
+        import triton  # noqa: F401
+    except Exception as exc:
+        return False, f"triton package unavailable ({exc})"
+
+    if os.name == "nt":
+        return True, ""
+
+    missing: list[str] = []
+    cc_env = os.environ.get("CC")
+    has_cc = bool(
+        (cc_env and (shutil.which(cc_env) or Path(cc_env).is_file()))
+        or shutil.which("gcc")
+        or shutil.which("clang")
+    )
+    if not has_cc:
+        missing.append("C compiler (gcc/clang)")
+
+    scheme = sysconfig.get_default_scheme()
+    if scheme == "posix_local":
+        scheme = "posix_prefix"
+    inc_dir = sysconfig.get_paths(scheme=scheme).get("include", "")
+    if not inc_dir or not (Path(inc_dir) / "Python.h").is_file():
+        missing.append("Python.h headers (python3-dev)")
+
+    if missing:
+        return False, "missing " + " and ".join(missing)
+    return True, ""
+
+
+HAS_TRITON, TRITON_DISABLED_REASON = _probe_triton_toolchain()
 
 
 @dataclass(frozen=True)
@@ -25,6 +57,7 @@ class GPUHardwareProfile:
     has_cuda: bool
     is_wsl: bool
     has_triton: bool
+    triton_disabled_reason: str
     device_name: str
     arch_family: str
     cc_major: int
@@ -76,6 +109,7 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
             has_cuda=False,
             is_wsl=is_wsl,
             has_triton=False,
+            triton_disabled_reason=TRITON_DISABLED_REASON,
             device_name="CPU",
             arch_family="CPU",
             cc_major=0,
@@ -143,6 +177,7 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
         has_cuda=True,
         is_wsl=is_wsl,
         has_triton=HAS_TRITON,
+        triton_disabled_reason=TRITON_DISABLED_REASON,
         device_name=str(props.name),
         arch_family=_arch_family_name(major, minor),
         cc_major=major,
