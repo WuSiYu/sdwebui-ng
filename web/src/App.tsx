@@ -214,8 +214,9 @@ export const App: React.FC = () => {
     mask_blur: 4,
     inpaint_mask_invert: false,
     inpainting_fill: 1,
-    inpaint_full_res: true,
+    inpaint_full_res: false,
     inpaint_full_res_padding: 64,
+    inpaint_region_cache: true,
     resize_mode: 0,
     prompt: "",
     negative_prompt: "",
@@ -1135,21 +1136,45 @@ export const App: React.FC = () => {
                     })}
                   </div>
 
-                  {i2i.mode === "inpaint_sketch" && (
-                    <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#f8f9fb] dark:bg-[#171a23] border border-[#e6e8ee] dark:border-white/8 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={i2i.sketch_inpaint_only}
-                        onChange={(e) =>
-                          setI2i((p) => ({ ...p, sketch_inpaint_only: e.target.checked }))
-                        }
-                        className="rounded accent-[#1a73e8]"
-                      />
-                      <span>
-                        {t("仅重绘涂色区域", "Mask painted strokes only")}
-                      </span>
-                    </label>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {i2i.mode === "inpaint_sketch" && (
+                      <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#f8f9fb] dark:bg-[#171a23] border border-[#e6e8ee] dark:border-white/8 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={i2i.sketch_inpaint_only}
+                          onChange={(e) =>
+                            setI2i((p) => ({ ...p, sketch_inpaint_only: e.target.checked }))
+                          }
+                          className="rounded accent-[#1a73e8]"
+                        />
+                        <span>
+                          {t("仅重绘涂色区域", "Mask painted strokes only")}
+                        </span>
+                      </label>
+                    )}
+
+                    {(i2i.mode === "inpaint" ||
+                      (i2i.mode === "inpaint_sketch" && i2i.sketch_inpaint_only)) &&
+                      !i2i.inpaint_full_res && (
+                        <label
+                          title={t(
+                            "全图重绘时隔步复用未遮罩区背景特征，仅计算蒙版邻域以加速采样",
+                            "Cache unmasked background features across steps during whole-picture inpainting"
+                          )}
+                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#f8f9fb] dark:bg-[#171a23] border border-[#e6e8ee] dark:border-white/8 text-xs text-gray-700 dark:text-gray-200 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={i2i.inpaint_region_cache}
+                            onChange={(e) =>
+                              setI2i((p) => ({ ...p, inpaint_region_cache: e.target.checked }))
+                            }
+                            className="rounded accent-[#1a73e8]"
+                          />
+                          <span>{t("局部背景缓存", "Region Cache")}</span>
+                        </label>
+                      )}
+                  </div>
                 </div>
 
                 {/* Source Canvas + Output Stage Two-Column Grid */}

@@ -260,6 +260,60 @@ class _CrossAttention(nn.Module):
             out = zero_copy_sdpa(q, k, v)
         return _fp8_or_fp16_linear(out, self.to_out[0].weight, self.to_out[0].bias, enable_fp8, self._fp8_out)
 
+    def forward_self_region_cached(
+        self,
+        x: torch.Tensor,
+        mode: str,
+        bg_indices: torch.Tensor | None,
+        kv_cache_list: list[tuple[torch.Tensor, torch.Tensor] | None],
+        cache_idx: int,
+        attn_backend: str = "cudnn_sdpa",
+        enable_fp8: bool = False,
+    ) -> torch.Tensor:
+        """
+        Dual-Rate Region-Cached Self-Attention for Whole-Picture Inpainting:
+        - `mode == "save_bg"` (Anchor full-image step): saves background `(K_bg, V_bg)` outside local BBox.
+        - `mode == "use_bg"` (Local cropped BBox step): projects `(Q_box, K_box, V_box)` ONLY for BBox tokens,
+          and attends `Q_box` against `[K_box, cached K_bg]` to preserve 100% global image context!
+        """
+        b, n, _ = x.shape
+        if self.w_qkv is not None:
+            qkv = _fp8_or_fp16_linear(x, self.w_qkv, None, enable_fp8, self._fp8_qkv)
+            qkv = qkv.view(b, n, 3, self.heads, self.dim_head)
+            q = qkv[:, :, 0].transpose(1, 2)
+            k = qkv[:, :, 1].transpose(1, 2)
+            v = qkv[:, :, 2].transpose(1, 2)
+        else:
+            q = self.to_q(x).view(b, n, self.heads, self.dim_head).transpose(1, 2)
+            k = self.to_k(x).view(b, n, self.heads, self.dim_head).transpose(1, 2)
+            v = self.to_v(x).view(b, n, self.heads, self.dim_head).transpose(1, 2)
+
+        if mode == "save_bg":
+            if bg_indices is not None and bg_indices.numel() > 0:
+                kv_cache_list[cache_idx] = (
+                    k.index_select(2, bg_indices).contiguous(),
+                    v.index_select(2, bg_indices).contiguous(),
+                )
+            else:
+                kv_cache_list[cache_idx] = None
+            if attn_backend == "sage_int8" and n >= 2048:
+                out = sage_attention_int8(q, k, v)
+            else:
+                out = zero_copy_sdpa(q, k, v)
+        else:
+            cached = kv_cache_list[cache_idx]
+            if cached is not None:
+                k_bg, v_bg = cached
+                if k_bg.shape[0] != b:
+                    k_bg = k_bg[:b]
+                    v_bg = v_bg[:b]
+                k_all = torch.cat([k, k_bg], dim=2)
+                v_all = torch.cat([v, v_bg], dim=2)
+                out = zero_copy_sdpa(q, k_all, v_all)
+            else:
+                out = zero_copy_sdpa(q, k, v)
+        return _fp8_or_fp16_linear(out, self.to_out[0].weight, self.to_out[0].bias, enable_fp8, self._fp8_out)
+
     def forward_cross(
         self,
         x: torch.Tensor,
@@ -305,6 +359,50 @@ class _BasicTransformerBlock(nn.Module):
             return x + ff_out
 
         x = x + self.attn1.forward_self(self.norm1(x), attn_backend=attn_backend, enable_fp8=enable_fp8)
+        x = x + self.attn2.forward_cross(self.norm2(x), k_cross, v_cross, attn_mask=cross_mask, enable_fp8=enable_fp8)
+        x = x + self.ff(self.norm3(x), use_triton=False, enable_fp8=enable_fp8)
+        return x
+
+    def forward_region_cached(
+        self,
+        x: torch.Tensor,
+        k_cross: torch.Tensor,
+        v_cross: torch.Tensor,
+        region_mode: str,
+        bg_indices: torch.Tensor | None,
+        kv_cache_list: list[tuple[torch.Tensor, torch.Tensor] | None],
+        cache_idx: int,
+        cross_mask: torch.Tensor | None = None,
+        use_triton: bool = True,
+        attn_backend: str = "cudnn_sdpa",
+        enable_fp8: bool = False,
+    ) -> torch.Tensor:
+        if use_triton and x.is_cuda:
+            n1 = fused_layernorm(x, self.norm1.weight, self.norm1.bias, 1e-5)
+            a1 = self.attn1.forward_self_region_cached(
+                n1,
+                mode=region_mode,
+                bg_indices=bg_indices,
+                kv_cache_list=kv_cache_list,
+                cache_idx=cache_idx,
+                attn_backend=attn_backend,
+                enable_fp8=enable_fp8,
+            )
+            x, n2 = fused_add_layernorm(x, a1, self.norm2.weight, self.norm2.bias, 1e-5)
+            a2 = self.attn2.forward_cross(n2, k_cross, v_cross, attn_mask=cross_mask, enable_fp8=enable_fp8)
+            x, n3 = fused_add_layernorm(x, a2, self.norm3.weight, self.norm3.bias, 1e-5)
+            ff_out = self.ff(n3, use_triton=True, enable_fp8=enable_fp8)
+            return x + ff_out
+
+        x = x + self.attn1.forward_self_region_cached(
+            self.norm1(x),
+            mode=region_mode,
+            bg_indices=bg_indices,
+            kv_cache_list=kv_cache_list,
+            cache_idx=cache_idx,
+            attn_backend=attn_backend,
+            enable_fp8=enable_fp8,
+        )
         x = x + self.attn2.forward_cross(self.norm2(x), k_cross, v_cross, attn_mask=cross_mask, enable_fp8=enable_fp8)
         x = x + self.ff(self.norm3(x), use_triton=False, enable_fp8=enable_fp8)
         return x
@@ -357,6 +455,49 @@ class _SpatialTransformer(nn.Module):
         seq = self.proj_out(seq)
 
         # ZERO-TRANSPOSE ALIASING BACK: contiguous [B, H*W, C] -> channels_last [B, C, H, W]!
+        out_nhwc = seq.view(b, h, w, c).permute(0, 3, 1, 2)
+        return x_in + out_nhwc, kv_offset
+
+    def forward_region_cached(
+        self,
+        x: torch.Tensor,
+        cross_kvs: list[tuple[torch.Tensor, torch.Tensor]],
+        kv_offset: int,
+        region_mode: str,
+        bg_indices: torch.Tensor | None,
+        kv_cache_list: list[tuple[torch.Tensor, torch.Tensor] | None],
+        cross_mask: torch.Tensor | None = None,
+        use_triton: bool = True,
+        attn_backend: str = "cudnn_sdpa",
+        enable_fp8: bool = False,
+    ) -> tuple[torch.Tensor, int]:
+        b, c, h, w = x.shape
+        x_in = x
+        if use_triton and x.is_cuda:
+            normed = fused_nhwc_groupnorm_silu(x, self.norm.weight, self.norm.bias, apply_silu=False)
+            seq = normed.permute(0, 2, 3, 1).view(b, h * w, c)
+        else:
+            seq = self.norm(x).permute(0, 2, 3, 1).contiguous().view(b, h * w, c)
+
+        seq = self.proj_in(seq)
+        for blk in self.transformer_blocks:
+            k_c, v_c = cross_kvs[kv_offset]
+            idx = kv_offset
+            kv_offset += 1
+            seq = blk.forward_region_cached(
+                seq,
+                k_c,
+                v_c,
+                region_mode=region_mode,
+                bg_indices=bg_indices,
+                kv_cache_list=kv_cache_list,
+                cache_idx=idx,
+                cross_mask=cross_mask,
+                use_triton=use_triton,
+                attn_backend=attn_backend,
+                enable_fp8=enable_fp8,
+            )
+        seq = self.proj_out(seq)
         out_nhwc = seq.view(b, h, w, c).permute(0, 3, 1, 2)
         return x_in + out_nhwc, kv_offset
 
@@ -573,6 +714,100 @@ class SDXLUNetModel(nn.Module):
             # skipping ALL 70 Transformer blocks when reused on the next step!
             if out_idx == 5 and deepcache_save_buf is not None:
                 deepcache_save_buf.copy_(h)
+
+        if use_triton and h.is_cuda:
+            h = fused_nhwc_groupnorm_silu(h, self.out[0].weight, self.out[0].bias, apply_silu=True)
+            return self.out[2](h)
+        return self.out[2](F.silu(self.out[0](h)))
+
+    def forward_inpaint_region_cached(
+        self,
+        x: torch.Tensor,
+        step_rb_embs: list[torch.Tensor],
+        cross_kvs: list[tuple[torch.Tensor, torch.Tensor]],
+        region_mode: str,
+        bg_idx_ds2: torch.Tensor | None,
+        bg_idx_ds4: torch.Tensor | None,
+        kv_cache_list: list[tuple[torch.Tensor, torch.Tensor] | None],
+        cross_mask: torch.Tensor | None = None,
+        use_triton: bool = True,
+        attn_backend: str = "cudnn_sdpa",
+        enable_fp8: bool = False,
+    ) -> torch.Tensor:
+        """
+        Dual-Rate Region-Cached UNet forward for Whole-Picture Inpainting:
+        - `region_mode == "save_bg"`: Full-image pass capturing all 70 layers' background Self-Attn `(K_bg, V_bg)`.
+        - `region_mode == "use_bg"`: Cropped local `BBox` pass (multiples of 4 latent px) cutting Conv2d, GroupNorm,
+          Cross-Attn, and 10,240-dim GEGLU FFN FLOPs proportionally to `BBox` area while attending to cached `K_bg, V_bg`!
+        """
+        hs: list[torch.Tensor] = []
+        rb_idx = 0
+        kv_idx = 0
+        h = x
+
+        for seq in self.input_blocks:
+            for mod in seq:
+                if isinstance(mod, _ResBlock):
+                    h = mod(h, precomputed_emb_out=step_rb_embs[rb_idx], use_triton=use_triton)
+                    rb_idx += 1
+                elif isinstance(mod, _SpatialTransformer):
+                    bg_idx = bg_idx_ds2 if mod.in_channels == 640 else bg_idx_ds4
+                    h, kv_idx = mod.forward_region_cached(
+                        h,
+                        cross_kvs,
+                        kv_idx,
+                        region_mode=region_mode,
+                        bg_indices=bg_idx,
+                        kv_cache_list=kv_cache_list,
+                        cross_mask=cross_mask,
+                        use_triton=use_triton,
+                        attn_backend=attn_backend,
+                        enable_fp8=enable_fp8,
+                    )
+                else:
+                    h = mod(h)
+            hs.append(h)
+
+        for mod in self.middle_block:
+            if isinstance(mod, _ResBlock):
+                h = mod(h, precomputed_emb_out=step_rb_embs[rb_idx], use_triton=use_triton)
+                rb_idx += 1
+            elif isinstance(mod, _SpatialTransformer):
+                h, kv_idx = mod.forward_region_cached(
+                    h,
+                    cross_kvs,
+                    kv_idx,
+                    region_mode=region_mode,
+                    bg_indices=bg_idx_ds4,
+                    kv_cache_list=kv_cache_list,
+                    cross_mask=cross_mask,
+                    use_triton=use_triton,
+                    attn_backend=attn_backend,
+                    enable_fp8=enable_fp8,
+                )
+
+        for seq in self.output_blocks:
+            h = torch.cat([h, hs.pop()], dim=1).contiguous(memory_format=torch.channels_last)
+            for mod in seq:
+                if isinstance(mod, _ResBlock):
+                    h = mod(h, precomputed_emb_out=step_rb_embs[rb_idx], use_triton=use_triton)
+                    rb_idx += 1
+                elif isinstance(mod, _SpatialTransformer):
+                    bg_idx = bg_idx_ds2 if mod.in_channels == 640 else bg_idx_ds4
+                    h, kv_idx = mod.forward_region_cached(
+                        h,
+                        cross_kvs,
+                        kv_idx,
+                        region_mode=region_mode,
+                        bg_indices=bg_idx,
+                        kv_cache_list=kv_cache_list,
+                        cross_mask=cross_mask,
+                        use_triton=use_triton,
+                        attn_backend=attn_backend,
+                        enable_fp8=enable_fp8,
+                    )
+                else:
+                    h = mod(h)
 
         if use_triton and h.is_cuda:
             h = fused_nhwc_groupnorm_silu(h, self.out[0].weight, self.out[0].bias, apply_silu=True)

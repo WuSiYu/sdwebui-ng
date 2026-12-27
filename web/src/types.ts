@@ -131,6 +131,7 @@ export interface Img2ImgState {
   inpainting_fill: number;
   inpaint_full_res: boolean;
   inpaint_full_res_padding: number;
+  inpaint_region_cache: boolean;
   resize_mode: number;
   prompt: string;
   negative_prompt: string;

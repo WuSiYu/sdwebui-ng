@@ -169,8 +169,9 @@ class StudioImg2ImgRequest(BaseModel):
     mask_blur: float = 4.0
     inpaint_mask_invert: bool = False
     inpainting_fill: int = 1  # 0=fill, 1=original, 2=latent noise, 3=latent nothing
-    inpaint_full_res: bool = True  # True = Only masked, False = Whole picture
+    inpaint_full_res: bool = False  # True = Only masked, False = Whole picture
     inpaint_full_res_padding: int = 64
+    inpaint_region_cache: bool = True
     resize_mode: int = 0  # 0=Just resize, 1=Crop and resize, 2=Resize and fill
     prompt: str = ""
     negative_prompt: str = ""
@@ -589,6 +590,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             inpainting_fill=int(req.inpainting_fill),
             inpaint_full_res=bool(req.inpaint_full_res),
             inpaint_full_res_padding=int(req.inpaint_full_res_padding),
+            inpaint_region_cache=bool(req.inpaint_region_cache),
             resize_mode=int(req.resize_mode),
             prompt=req.prompt,
             negative_prompt=req.negative_prompt,

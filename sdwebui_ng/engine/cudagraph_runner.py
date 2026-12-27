@@ -313,6 +313,9 @@ class PreparedTrajectoryDenoiser:
         deepcache_interval: int = 2,
         deepcache_start_ratio: float = 0.2,
         deepcache_end_ratio: float = 0.85,
+        inpaint_keep_mask: torch.Tensor | None = None,
+        enable_region_cache: bool = False,
+        region_cache_interval: int = 3,
     ) -> None:
         self.runner = runner
         self.unet = runner.unet
@@ -412,6 +415,66 @@ class PreparedTrajectoryDenoiser:
                     self._branches[0]["adm_cond"],
                 )
         self._deep_cache_valid = False
+
+        # Optional Dual-Rate Region Cache for Whole-Picture Inpainting:
+        # Refreshes 70-layer background Self-Attention (K_bg, V_bg) every `region_cache_interval` steps,
+        # and runs intermediate steps exclusively on the cropped `Mask + Halo` sub-rectangle!
+        self._region_bbox: tuple[int, int, int, int] | None = None
+        self._region_bg_ds2: torch.Tensor | None = None
+        self._region_bg_ds4: torch.Tensor | None = None
+        self._region_kv_cache: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        self._region_kv_ready: bool = False
+        self._region_interval: int = max(2, int(region_cache_interval))
+
+        if (
+            enable_region_cache
+            and inpaint_keep_mask is not None
+            and self.total_steps >= 5
+            and h_lat >= 32
+            and w_lat >= 32
+            and h_lat % 4 == 0
+            and w_lat % 4 == 0
+        ):
+            repaint_pts = torch.nonzero(inpaint_keep_mask[0, 0] < 0.999, as_tuple=False)
+            if repaint_pts.numel() > 0:
+                my0 = int(repaint_pts[:, 0].min().item())
+                my1 = int(repaint_pts[:, 0].max().item()) + 1
+                mx0 = int(repaint_pts[:, 1].min().item())
+                mx1 = int(repaint_pts[:, 1].max().item()) + 1
+                halo = 20  # 160 image pixels context margin on each side
+                min_side_y = min(h_lat, 56)
+                min_side_x = min(w_lat, 56)
+                cy, cx = (my0 + my1) // 2, (mx0 + mx1) // 2
+                half_y = max((my1 - my0 + 1) // 2 + halo, min_side_y // 2)
+                half_x = max((mx1 - mx0 + 1) // 2 + halo, min_side_x // 2)
+
+                y0 = max(0, min(my0, cy - half_y) & ~3)
+                y1 = min(h_lat, ((max(my1, cy + half_y) + 3) & ~3))
+                if y1 - y0 < min_side_y:
+                    if y0 == 0:
+                        y1 = min(h_lat, (min_side_y + 3) & ~3)
+                    elif y1 == h_lat:
+                        y0 = max(0, (h_lat - min_side_y) & ~3)
+
+                x0 = max(0, min(mx0, cx - half_x) & ~3)
+                x1 = min(w_lat, ((max(mx1, cx + half_x) + 3) & ~3))
+                if x1 - x0 < min_side_x:
+                    if x0 == 0:
+                        x1 = min(w_lat, (min_side_x + 3) & ~3)
+                    elif x1 == w_lat:
+                        x0 = max(0, (w_lat - min_side_x) & ~3)
+
+                box_area = (y1 - y0) * (x1 - x0)
+                if 0 < box_area <= int(0.68 * h_lat * w_lat):
+                    self._region_bbox = (y0, y1, x0, x1)
+                    is_bg2 = torch.ones((h_lat // 2, w_lat // 2), dtype=torch.bool, device=self.device)
+                    is_bg2[y0 // 2 : y1 // 2, x0 // 2 : x1 // 2] = False
+                    self._region_bg_ds2 = torch.nonzero(is_bg2.view(-1), as_tuple=False).squeeze(1)
+
+                    is_bg4 = torch.ones((h_lat // 4, w_lat // 4), dtype=torch.bool, device=self.device)
+                    is_bg4[y0 // 4 : y1 // 4, x0 // 4 : x1 // 4] = False
+                    self._region_bg_ds4 = torch.nonzero(is_bg4.view(-1), as_tuple=False).squeeze(1)
+                    self._region_kv_cache = [None] * len(self.unet._all_transformer_blocks)
 
     def _build_branch(
         self,
@@ -518,6 +581,111 @@ class PreparedTrajectoryDenoiser:
         kvs = br["kvs_cond"] if kind == "single_cond" else br["kvs_full"]
         has_mask = br["has_mask_cond"] if kind == "single_cond" else br["has_mask_full"]
         mask = br["mask_cond"] if kind == "single_cond" else br["mask_full"]
+
+        # Fast-Path for Whole-Picture Inpainting Dual-Rate Region Cache
+        if self._region_bbox is not None:
+            y0, y1, x0, x1 = self._region_bbox
+            is_anchor = (
+                call_idx == 0
+                or not self._region_kv_ready
+                or sched_step >= self.total_steps - 2
+                or (call_idx % self._region_interval == 0)
+            )
+            cfg_t = torch.tensor([self.cfg_scale], device=self.device, dtype=torch.float32)
+
+            if is_anchor:
+                # Anchor step always runs full B=2 image to refresh both cond & uncond background Self-Attn KVs
+                if exact_sched_match:
+                    anchor_rbs = [e[sched_step] for e in self._precomp_rb_full]
+                else:
+                    c_n_a = self.schedule.sigma_to_t(sigma_scalar.view(1))
+                    anchor_rbs = [e[0] for e in self.unet.precompute_step_resblock_embeddings(c_n_a, br["adm_full"])]
+                x_scaled = (x_lat * c_in).to(dtype=self.dtype).contiguous(memory_format=torch.channels_last)
+                x_in = torch.cat([x_scaled, x_scaled], dim=0)
+                eps_full = self.unet.forward_inpaint_region_cached(
+                    x_in,
+                    anchor_rbs,
+                    br["kvs_full"],
+                    region_mode="save_bg",
+                    bg_idx_ds2=self._region_bg_ds2,
+                    bg_idx_ds4=self._region_bg_ds4,
+                    kv_cache_list=self._region_kv_cache,
+                    cross_mask=br["mask_full"],
+                    use_triton=self.use_triton,
+                    attn_backend=self.attn_backend,
+                    enable_fp8=self.enable_fp8,
+                )
+                self._region_kv_ready = True
+                out_buf = torch.empty_like(x_lat)
+                fused_cfg_denoised(
+                    eps_full.contiguous(),
+                    x_lat,
+                    c_out,
+                    cfg_t,
+                    out_buf=out_buf,
+                    delta_buf=self.shared_delta_buf,
+                    mode=1,
+                )
+                return out_buf
+
+            # Local cropped step: runs Conv2d, FFN, and Self-Attn Q exclusively on [y0:y1, x0:x1]!
+            x_box_lat = x_lat[:, :, y0:y1, x0:x1].contiguous()
+            x_box_scaled = (x_box_lat * c_in).to(dtype=self.dtype).contiguous(memory_format=torch.channels_last)
+            delta_box = self.shared_delta_buf[:, :, y0:y1, x0:x1].contiguous()
+            den_box = torch.empty_like(x_box_lat)
+
+            if kind == "single_cond":
+                eps_box = self.unet.forward_inpaint_region_cached(
+                    x_box_scaled,
+                    step_rbs,
+                    kvs,
+                    region_mode="use_bg",
+                    bg_idx_ds2=None,
+                    bg_idx_ds4=None,
+                    kv_cache_list=self._region_kv_cache,
+                    cross_mask=mask,
+                    use_triton=self.use_triton,
+                    attn_backend=self.attn_backend,
+                    enable_fp8=self.enable_fp8,
+                )
+                fused_cfg_denoised(
+                    eps_box.contiguous(),
+                    x_box_lat,
+                    c_out,
+                    cfg_t,
+                    out_buf=den_box,
+                    delta_buf=delta_box,
+                    mode=2,
+                )
+            else:
+                x_box_in = torch.cat([x_box_scaled, x_box_scaled], dim=0)
+                eps_box = self.unet.forward_inpaint_region_cached(
+                    x_box_in,
+                    step_rbs,
+                    kvs,
+                    region_mode="use_bg",
+                    bg_idx_ds2=None,
+                    bg_idx_ds4=None,
+                    kv_cache_list=self._region_kv_cache,
+                    cross_mask=mask,
+                    use_triton=self.use_triton,
+                    attn_backend=self.attn_backend,
+                    enable_fp8=self.enable_fp8,
+                )
+                fused_cfg_denoised(
+                    eps_box.contiguous(),
+                    x_box_lat,
+                    c_out,
+                    cfg_t,
+                    out_buf=den_box,
+                    delta_buf=delta_box,
+                    mode=1,
+                )
+                self.shared_delta_buf[:, :, y0:y1, x0:x1].copy_(delta_box)
+
+            out_buf = x_lat.clone()
+            out_buf[:, :, y0:y1, x0:x1] = den_box
+            return out_buf
 
         if not self.use_cudagraph:
             out_buf = torch.empty_like(x_lat)

@@ -77,6 +77,7 @@ export const studioApi = {
         inpainting_fill: state.inpainting_fill,
         inpaint_full_res: state.inpaint_full_res,
         inpaint_full_res_padding: state.inpaint_full_res_padding,
+        inpaint_region_cache: state.inpaint_region_cache,
         resize_mode: state.resize_mode,
         prompt: state.prompt,
         negative_prompt: state.negative_prompt,

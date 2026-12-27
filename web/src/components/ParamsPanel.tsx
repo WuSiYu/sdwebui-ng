@@ -310,8 +310,8 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
                 <div className="inline-flex rounded-lg bg-[#f2f4f7] dark:bg-[#191d27] p-0.5 w-full">
                   {(
                     [
-                      [true, t("仅蒙版区域", "Only masked")],
                       [false, t("全图", "Whole picture")],
+                      [true, t("仅蒙版区域", "Only masked")],
                     ] as const
                   ).map(([val, lbl]) => (
                     <button
@@ -328,6 +328,17 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
                     </button>
                   ))}
                 </div>
+                {!i2i.inpaint_full_res && (
+                  <label className="mt-2 flex items-center gap-2 p-2 rounded-lg bg-[#f7f8fa] dark:bg-[#191d27] border border-[#e5e7ed] dark:border-[#272d3d] text-gray-700 dark:text-gray-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={i2i.inpaint_region_cache}
+                      onChange={(e) => onChange({ inpaint_region_cache: e.target.checked })}
+                      className="rounded accent-[#1a73e8]"
+                    />
+                    <span>{t("局部背景缓存加速", "Region background cache")}</span>
+                  </label>
+                )}
               </div>
 
               <div>

@@ -8,9 +8,11 @@ Includes:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import datetime
+import hashlib
 from pathlib import Path
 import threading
 import time
@@ -119,6 +121,7 @@ class Img2ImgParams:
     inpainting_fill: int = 1  # 0=fill, 1=original, 2=latent noise, 3=latent nothing
     inpaint_full_res: bool = False  # True = "Only masked", False = "Whole picture"
     inpaint_full_res_padding: int = 64
+    inpaint_region_cache: bool = True  # Dual-rate background KV cache for fast Whole-picture inpainting
     overlay_inpaint: bool = True
     prompt: str = ""
     negative_prompt: str = ""
@@ -175,6 +178,7 @@ class SDXLPipelineManager:
 
         self._copy_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         self._io_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sdwebui-io")
+        self._vae_encode_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._file_counter = 0
         self.last_infotext: str = ""
         self.last_image_name: str = ""
@@ -290,6 +294,7 @@ class SDXLPipelineManager:
             self.runner.clear_graphs()
         if self.bundle is not None:
             self.bundle.vae._decode_graphs.clear()
+        self._vae_encode_cache.clear()
         self.bundle = None
         self.runner = None
         if self.device.type == "cuda":
@@ -1094,18 +1099,32 @@ class SDXLPipelineManager:
                     else work_src_rgb
                 )
 
-                init_arr = torch.from_numpy(np.array(vae_input_pil)).to(device=self.device, dtype=torch.float32)
-                init_tensor = init_arr.permute(2, 0, 1).unsqueeze(0).div_(127.5).sub_(1.0)
-
                 t_ve = time.perf_counter()
-                init_latent = bundle.vae.encode(
-                    init_tensor,
-                    use_triton=self._eff_triton(),
-                    enable_tiling=self.opts.enable_tiled_vae,
-                    tile_threshold_pixels=self._eff_tile_px(),
-                    tile_latent=self._eff_vae_tile_lat(),
-                ).float()
-                del init_tensor, init_arr
+                img_digest = hashlib.blake2b(np.ascontiguousarray(vae_input_pil), digest_size=16).hexdigest()
+                enc_cache_key = (
+                    img_digest,
+                    vae_input_pil.size,
+                    bundle.vae_name,
+                    str(bundle.vae.encoder.conv_in.weight.dtype),
+                )
+                if enc_cache_key in self._vae_encode_cache:
+                    self._vae_encode_cache.move_to_end(enc_cache_key)
+                    init_latent = self._vae_encode_cache[enc_cache_key].to(device=self.device, dtype=torch.float32)
+                else:
+                    init_arr = torch.from_numpy(np.array(vae_input_pil)).to(device=self.device, dtype=torch.float32)
+                    init_tensor = init_arr.permute(2, 0, 1).unsqueeze(0).div_(127.5).sub_(1.0)
+                    encoded_fp16 = bundle.vae.encode(
+                        init_tensor,
+                        use_triton=self._eff_triton(),
+                        enable_tiling=self.opts.enable_tiled_vae,
+                        tile_threshold_pixels=self._eff_tile_px(),
+                        tile_latent=self._eff_vae_tile_lat(),
+                    )
+                    del init_tensor, init_arr
+                    if len(self._vae_encode_cache) >= 4:
+                        self._vae_encode_cache.popitem(last=False)
+                    self._vae_encode_cache[enc_cache_key] = encoded_fp16.detach().cpu()
+                    init_latent = encoded_fp16.float()
                 timings["vae_encode_ms"] = (time.perf_counter() - t_ve) * 1000.0
 
                 # Exact A1111 `mask_round=True`: binary {0, 1} latent mask prevents multi-step fractional latent smearing,
@@ -1229,6 +1248,8 @@ class SDXLPipelineManager:
                             deepcache_interval=self.opts.deepcache_interval,
                             deepcache_start_ratio=self.opts.deepcache_start_ratio,
                             deepcache_end_ratio=self.opts.deepcache_end_ratio,
+                            inpaint_keep_mask=latent_keep_mask if (has_mask and crop_box is None) else None,
+                            enable_region_cache=bool(p.inpaint_region_cache and has_mask and crop_box is None),
                         )
 
                         def _denoise_wrapped(lat: torch.Tensor, sig_s: torch.Tensor, c_idx: int, s_idx: int) -> torch.Tensor:
@@ -1304,8 +1325,23 @@ class SDXLPipelineManager:
                     ]
 
                     need_pixel_overlay = has_mask and (crop_box is not None or p.overlay_inpaint)
+                    sub_decode_px_box: tuple[int, int, int, int] | None = None
+                    decode_latents = samples
+                    if need_pixel_overlay and crop_box is None and work_mask_pil is not None:
+                        ys_nz, xs_nz = np.nonzero(np.asarray(work_mask_pil, dtype=np.uint8) > 0)
+                        if len(ys_nz) > 0:
+                            vae_halo = 20  # 160px seamless conv receptive-field margin around blurred mask
+                            lx1 = max(0, (int(xs_nz.min()) // 8 - vae_halo) & ~3)
+                            ly1 = max(0, (int(ys_nz.min()) // 8 - vae_halo) & ~3)
+                            lx2 = min(w_lat, ((int(xs_nz.max()) + 8) // 8 + vae_halo + 3) & ~3)
+                            ly2 = min(h_lat, ((int(ys_nz.max()) + 8) // 8 + vae_halo + 3) & ~3)
+                            if 0 < (ly2 - ly1) * (lx2 - lx1) <= int(0.72 * h_lat * w_lat):
+                                decode_latents = samples[:, :, ly1:ly2, lx1:lx2].contiguous()
+                                sub_decode_px_box = (lx1 * 8, ly1 * 8, lx2 * 8, ly2 * 8)
+
+                    t_vd = time.perf_counter()
                     imgs = self._decode_and_postprocess_async(
-                        samples,
+                        decode_latents,
                         iter_infos,
                         iter_seeds,
                         subdir_name="img2img-images",
@@ -1313,6 +1349,7 @@ class SDXLPipelineManager:
                         pending_futures=pending_saves,
                         record_stream=not need_pixel_overlay,
                     )
+                    timings["vae_and_dma_ms"] = timings.get("vae_and_dma_ms", 0.0) + (time.perf_counter() - t_vd) * 1000.0
 
                     if need_pixel_overlay and full_blurred_mask is not None and work_mask_pil is not None:
                         composited_imgs: list[Image.Image] = []
@@ -1324,6 +1361,11 @@ class SDXLPipelineManager:
                                 full_canvas = orig_rgb.copy()
                                 full_canvas.paste(patch, (cx1, cy1), mask=patch_mask)
                                 fin_im = full_canvas
+                            elif sub_decode_px_box is not None:
+                                px1, py1, px2, py2 = sub_decode_px_box
+                                base_clean = (clean_work_rgb or work_src_rgb).copy()
+                                base_clean.paste(dec_im, (px1, py1), mask=work_mask_pil.crop(sub_decode_px_box))
+                                fin_im = base_clean
                             else:
                                 fin_im = Image.composite(dec_im, clean_work_rgb or work_src_rgb, work_mask_pil)
 
