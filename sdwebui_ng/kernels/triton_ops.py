@@ -459,6 +459,8 @@ def fused_prepare_unet_input(
     duplicate_cfg: bool = True,
 ) -> torch.Tensor:
     """Writes [x * c_in, x * c_in] (or [x * c_in]) directly into static CUDAGraph buffer."""
+    if not x.is_contiguous():
+        x = x.contiguous()
     if not HAS_TRITON or not x.is_cuda or not get_hardware_profile().supports_triton_ops:
         scaled = (x * c_in).to(dtype=out_buf.dtype)
         if duplicate_cfg:
@@ -540,13 +542,21 @@ def fused_cfg_denoised(
     Fuses CFG combination + `eps` / `v_pred` scaling `denoised = x * c_skip + eps * c_out` in one pass,
     plus optional CUDAGraph-safe `RescaleCFG` (`cond_out_buf` + `cfg_rescale_tensor`).
     """
+    if not eps_out.is_contiguous():
+        eps_out = eps_out.contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
     if out_buf is None:
-        out_buf = torch.empty_like(x)
+        out_buf = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    elif not out_buf.is_contiguous():
+        raise ValueError("fused_cfg_denoised requires NCHW contiguous out_buf")
     if delta_buf is None:
         delta_buf = out_buf
+    elif not delta_buf.is_contiguous():
+        raise ValueError("fused_cfg_denoised requires NCHW contiguous delta_buf")
     want_rescale = cfg_rescale_tensor is not None
     if want_rescale and cond_out_buf is None:
-        cond_out_buf = torch.empty_like(out_buf)
+        cond_out_buf = torch.empty(out_buf.shape, device=out_buf.device, dtype=out_buf.dtype)
 
     if not HAS_TRITON or not x.is_cuda or not get_hardware_profile().supports_triton_ops:
         cfg = cfg_scale_tensor.float()

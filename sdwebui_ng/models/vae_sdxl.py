@@ -365,9 +365,15 @@ class SDXLAutoencoderKL(nn.Module):
             t_px = tile_latent * 8
             ov_px = 128 if tile_latent <= 64 else 192
             return self.encode_tiled(x, tile_px=t_px, overlap_px=ov_px, use_triton=use_triton)
-        moments = self.quant_conv(self.encoder(x, use_triton=use_triton))
-        mean, _ = torch.chunk(moments, 2, dim=1)
-        return (mean * SDXL_VAE_SCALE_FACTOR).to(dtype=torch.float16)
+        try:
+            moments = self.quant_conv(self.encoder(x, use_triton=use_triton))
+            mean, _ = torch.chunk(moments, 2, dim=1)
+            # Always return standard NCHW contiguous latents so downstream samplers & 1D kernels never see NHWC strides!
+            return (mean * SDXL_VAE_SCALE_FACTOR).to(dtype=torch.float16).contiguous()
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            t_px = min(tile_latent, 64) * 8
+            return self.encode_tiled(x, tile_px=t_px, overlap_px=128, use_triton=use_triton)
 
     @torch.inference_mode()
     def encode_tiled(

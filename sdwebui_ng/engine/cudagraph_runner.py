@@ -10,12 +10,15 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import itertools
 from typing import Any
 
 import torch
 
 from sdwebui_ng.kernels import fused_cfg_denoised, get_l2_manager
 from sdwebui_ng.models.unet_sdxl import SDXLUNetModel
+
+_NEXT_TRAJECTORY_KV_UID = itertools.count(1)
 
 
 @dataclass
@@ -487,7 +490,7 @@ class PreparedTrajectoryDenoiser:
         self._step_to_branch: list[int] = []
         unique_pairs: dict[tuple[int, int], int] = {}
         self._branches: list[dict[str, Any]] = []
-        self._next_kv_uid_base = id(self) & 0x7FFFFFFF
+        self._next_kv_uid_base = next(_NEXT_TRAJECTORY_KV_UID) * 1024
 
         # Determine global max N_ctx across all branches so a single CUDAGraph handles alternating lengths!
         max_n_ctx = max(
@@ -706,6 +709,9 @@ class PreparedTrajectoryDenoiser:
         mask = br["mask_cond"] if kind == "single_cond" else br["mask_full"]
         step_fp8 = self.enable_fp8 and (sched_step >= self.fp8_start_step)
 
+        if not x_lat.is_contiguous():
+            x_lat = x_lat.contiguous()
+
         # Fast-Path for Whole-Picture Inpainting Dual-Rate Region Cache
         if self._region_bbox is not None:
             y0, y1, x0, x1 = self._region_bbox
@@ -740,7 +746,7 @@ class PreparedTrajectoryDenoiser:
                     enable_fp8=step_fp8,
                 )
                 self._region_kv_ready = True
-                out_buf = torch.empty_like(x_lat)
+                out_buf = torch.empty(x_lat.shape, device=x_lat.device, dtype=x_lat.dtype)
                 fused_cfg_denoised(
                     eps_full.contiguous(),
                     x_lat,
@@ -818,7 +824,7 @@ class PreparedTrajectoryDenoiser:
             return out_buf
 
         if not self.use_cudagraph:
-            out_buf = torch.empty_like(x_lat)
+            out_buf = torch.empty(x_lat.shape, device=x_lat.device, dtype=x_lat.dtype)
             self.runner._run_step_body(
                 kind,
                 self.b_img,
@@ -865,7 +871,7 @@ class PreparedTrajectoryDenoiser:
             gc.collect()
             torch.cuda.empty_cache()
             self.use_cudagraph = False
-            out_buf = torch.empty_like(x_lat)
+            out_buf = torch.empty(x_lat.shape, device=x_lat.device, dtype=x_lat.dtype)
             self.runner._run_step_body(
                 kind,
                 self.b_img,

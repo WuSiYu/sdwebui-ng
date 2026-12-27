@@ -537,6 +537,13 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         else:
             raise HTTPException(status_code=400, detail=f"Unknown preset_id: {pid}")
         opts.save()
+        if not opts.use_cudagraph and not pm.state.busy:
+            if pm.runner is not None:
+                pm.runner.clear_graphs()
+            if pm.bundle is not None:
+                pm.bundle.vae._decode_graphs.clear()
+            if pm.device.type == "cuda":
+                torch.cuda.empty_cache()
         return {"status": _status_payload(), "options": opts.to_dict()}
 
     @router.post("/options")
