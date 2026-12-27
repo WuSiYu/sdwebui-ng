@@ -860,7 +860,7 @@ export const App: React.FC = () => {
               <span>{t("加速档位", "Engine Preset")}</span>
             </label>
             <select
-              value={boot?.status.preset_id || "exact_fast"}
+              value={boot?.status.preset_id || "fast"}
               onChange={(e) => {
                 if (e.target.value !== "custom") {
                   handlePresetChange(e.target.value);
@@ -882,7 +882,13 @@ export const App: React.FC = () => {
             <p className="px-0.5 text-[10.5px] text-gray-400 leading-snug pt-0.5">
               {boot?.status.preset_id === "custom"
                 ? boot.status.engine_flags.slice(1).join(" · ") || t("自定义加速组合", "Custom acceleration flags")
-                : getEnginePresetDescription(boot?.status.preset_id || "exact_fast", t, true)}
+                : getEnginePresetDescription(
+                    boot?.status.preset_id || "fast",
+                    t,
+                    true,
+                    boot?.presets,
+                    boot?.status
+                  )}
             </p>
           </div>
         </div>
@@ -1985,6 +1991,7 @@ export const App: React.FC = () => {
               <SettingsView
                 options={boot.options}
                 presets={boot.presets}
+                status={boot.status}
                 onSave={async (updates) => {
                   try {
                     const res = await studioApi.updateOptions(updates);

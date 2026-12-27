@@ -72,6 +72,7 @@ class GPUHardwareProfile:
     supports_vae_512_triton: bool
     supports_sage_int8: bool
     supports_fp8_linear: bool
+    supports_mxfp8: bool
     supports_l2_persistence: bool
 
     # Memory & SM Occupancy Adaptations
@@ -125,6 +126,7 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
             supports_vae_512_triton=False,
             supports_sage_int8=False,
             supports_fp8_linear=False,
+            supports_mxfp8=False,
             supports_l2_persistence=False,
             offload_clip_to_cpu=False,
             allow_cudagraph=False,
@@ -154,6 +156,7 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
     supports_vae_512_triton = HAS_TRITON and cc >= (8, 0)
     supports_sage_int8 = HAS_TRITON and cc >= (8, 0)
     supports_fp8_linear = cc >= (8, 9)
+    supports_mxfp8 = HAS_TRITON and cc >= (10, 0) and hasattr(torch, "float8_e8m0fnu")
     supports_l2_persistence = cc >= (8, 0) and l2_mb >= 32.0
 
     # VRAM Tiers:
@@ -214,6 +217,7 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
         supports_vae_512_triton=supports_vae_512_triton,
         supports_sage_int8=supports_sage_int8,
         supports_fp8_linear=supports_fp8_linear,
+        supports_mxfp8=supports_mxfp8,
         supports_l2_persistence=supports_l2_persistence,
         offload_clip_to_cpu=offload_clip,
         allow_cudagraph=allow_cg,

@@ -28,7 +28,7 @@ from sdwebui_ng.kernels import (
 from sdwebui_ng.models.clip_sdxl import sdxl_timestep_embedding
 
 
-from sdwebui_ng.kernels.triton_ops import fused_quantize_fp8
+from sdwebui_ng.kernels.triton_ops import fused_quantize_fp8, fused_quantize_mxfp8
 
 
 def _fp8_or_fp16_linear(
@@ -38,21 +38,42 @@ def _fp8_or_fp16_linear(
     enable_fp8: bool,
     w_fp8_cache: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Executes cuBLAS FP16 GEMM, or Ada/Hopper/Blackwell Tensor Core FP8 (_scaled_mm) when supported."""
-    if (
-        not enable_fp8
-        or not x.is_cuda
-        or x.dtype != torch.float16
-        or not get_hardware_profile().supports_fp8_linear
-    ):
+    """Executes Blackwell 1x32 hardware block-scaled MXFP8 (sm_100+), Ada Tensor-FP8 (sm_89), or FP16 GEMM."""
+    hw = get_hardware_profile()
+    if not enable_fp8 or not x.is_cuda or x.dtype != torch.float16 or not hw.supports_fp8_linear:
         return F.linear(x, weight, bias)
 
     orig_shape = x.shape
     x_2d = x.reshape(-1, orig_shape[-1])
-    if x_2d.shape[0] % 16 != 0 or x_2d.shape[1] % 16 != 0 or weight.shape[0] % 16 != 0:
+    m, k = x_2d.shape
+    n = weight.shape[0]
+
+    # 1. Blackwell 5th-Gen Tensor Core Native MXFP8 (1x32 E8M0 block-scaled MMA, uncut 838 TFLOPS pipe!)
+    if hw.supports_mxfp8 and k % 32 == 0 and n % 32 == 0:
+        if w_fp8_cache is not None and "mx_w_t" in w_fp8_cache:
+            w_t = w_fp8_cache["mx_w_t"]
+            w_scale = w_fp8_cache["mx_w_scale"]
+        else:
+            w_mx, w_scale = fused_quantize_mxfp8(weight)
+            w_t = w_mx.t()
+            if w_fp8_cache is not None:
+                w_fp8_cache["mx_w_t"] = w_t
+                w_fp8_cache["mx_w_scale"] = w_scale
+        x_mx, x_scale = fused_quantize_mxfp8(x_2d)
+        out = torch._scaled_mm(
+            x_mx,
+            w_t,
+            scale_a=x_scale,
+            scale_b=w_scale,
+            bias=bias,
+            out_dtype=torch.float16,
+        )
+        return out.view(*orig_shape[:-1], n)
+
+    # 2. Ada / Hopper Tensor-wise FP8 Fallback (sm_89 / sm_90)
+    if m % 16 != 0 or k % 16 != 0 or n % 16 != 0:
         return F.linear(x, weight, bias)
 
-    # Dynamic tensorwise FP8 e4m3fn scaling on RTX 5090 5th-Gen Tensor Cores
     if w_fp8_cache is not None and "w_t" in w_fp8_cache:
         w_t = w_fp8_cache["w_t"]
         w_scale = w_fp8_cache["w_scale"]
@@ -80,7 +101,7 @@ def _fp8_or_fp16_linear(
         bias=bias,
         out_dtype=torch.float16,
     )
-    return out.view(*orig_shape[:-1], weight.shape[0])
+    return out.view(*orig_shape[:-1], n)
 
 
 class _Upsample(nn.Module):

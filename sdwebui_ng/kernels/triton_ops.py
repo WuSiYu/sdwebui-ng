@@ -660,3 +660,105 @@ def fused_quantize_fp8(
     _fp8_quant_cast_kernel[(triton.cdiv(n, 2048),)](x_2d, amax_buf, scale_buf, out_fp8, n, BLOCK=2048, num_warps=4)
     return out_fp8, scale_buf
 
+
+# ==============================================================================
+# 7. Single-Pass Triton Blackwell Hardware MXFP8 (1x32 E8M0 Block-Scaled) Quantizer
+# Quantizes FP16 [M, K] -> float8_e4m3fn [M, K] + cuBLASLt 128x4 swizzled E8M0 scales
+# in ONE HBM pass with zero atomics, zero memsets, and full CUDAGraph compatibility!
+# ==============================================================================
+@triton.jit
+def _fused_quantize_mxfp8_swizzled_kernel(
+    x_ptr,
+    q_ptr,
+    scale_ptr,
+    M,
+    K,
+    n_col_blocks,
+    BLOCK_M: tl.constexpr,
+    NUM_K_BLOCKS: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_kb = tl.program_id(1)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = offs_m < M
+
+    c_base = pid_kb * NUM_K_BLOCKS
+    offs_kb = tl.arange(0, NUM_K_BLOCKS)
+    c_idx = c_base + offs_kb
+    offs_32 = tl.arange(0, 32)
+
+    k_offs = c_idx[:, None] * 32 + offs_32[None, :]
+    mask_k = k_offs < K
+    ptrs = x_ptr + offs_m[:, None, None] * K + k_offs[None, :, :]
+    full_mask = mask_m[:, None, None] & mask_k[None, :, :]
+
+    val = tl.load(ptrs, mask=full_mask, other=0.0).to(tl.float32)
+    min_norm = tl.full([1], 1.17549435e-38, dtype=tl.float32)
+    inv_448 = tl.full([1], 1.0 / 448.0, dtype=tl.float32)
+    c127 = tl.full([1], 127.0, dtype=tl.float32)
+    cn127 = tl.full([1], -127.0, dtype=tl.float32)
+    c448 = tl.full([1], 448.0, dtype=tl.float32)
+    cn448 = tl.full([1], -448.0, dtype=tl.float32)
+
+    amax = tl.maximum(tl.max(tl.abs(val), axis=2), min_norm[:, None])
+    exp_f = tl.math.ceil(tl.math.log2(amax * inv_448[:, None]))
+    exp_f = tl.minimum(tl.maximum(exp_f, cn127[:, None]), c127[:, None])
+    inv_scale = tl.math.exp2(-exp_f)
+
+    scaled = (val * inv_scale[:, :, None]).to(tl.float32)
+    q_val = tl.minimum(tl.maximum(scaled, cn448[:, None, None]), c448[:, None, None]).to(tl.float32).to(tl.float8e4nv)
+    tl.store(q_ptr + offs_m[:, None, None] * K + k_offs[None, :, :], q_val, mask=full_mask)
+
+    # Write ALL 128x4 padded block entries directly so s_u8 requires no prior zero-memset!
+    mask_sc = mask_m[:, None] & (c_idx[None, :] < (K // 32))
+    scale_u8 = tl.where(mask_sc, (exp_f.to(tl.int32) + 127).to(tl.uint8), 0)
+    rb = offs_m // 128
+    r_mod32 = offs_m & 31
+    r_q = (offs_m >> 5) & 3
+    cb = c_idx // 4
+    c_mod4 = c_idx & 3
+    swiz_off = (
+        ((rb[:, None] * n_col_blocks + cb[None, :]) * 32 + r_mod32[:, None]) * 16
+        + r_q[:, None] * 4
+        + c_mod4[None, :]
+    )
+    tl.store(scale_ptr + swiz_off, scale_u8)
+
+
+def fused_quantize_mxfp8(
+    x_2d: torch.Tensor,
+    out_fp8: torch.Tensor | None = None,
+    out_scale_u8: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes contiguous 2D `[M, K]` (`K % 32 == 0`) to MXFP8 `(float8_e4m3fn, swizzled float8_e8m0fnu)`."""
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    m, k = x_2d.shape
+    n_k32 = k // 32
+    n_row_blocks = (m + 127) // 128
+    n_col_blocks = (n_k32 + 3) // 4
+    need_sc_elems = n_row_blocks * n_col_blocks * 512
+
+    if out_fp8 is None or out_fp8.shape != (m, k):
+        out_fp8 = torch.empty((m, k), device=x_2d.device, dtype=torch.float8_e4m3fn)
+    if out_scale_u8 is None or out_scale_u8.numel() != need_sc_elems:
+        out_scale_u8 = torch.empty((need_sc_elems,), device=x_2d.device, dtype=torch.uint8)
+
+    # Launch over full padded (n_row_blocks * 128, n_col_blocks * 4) so padding bytes are zeroed in-kernel!
+    block_m = 32
+    num_kb = 4
+    grid = (n_row_blocks * (128 // block_m), n_col_blocks)
+    _fused_quantize_mxfp8_swizzled_kernel[grid](
+        x_2d,
+        out_fp8,
+        out_scale_u8,
+        m,
+        k,
+        n_col_blocks,
+        BLOCK_M=block_m,
+        NUM_K_BLOCKS=num_kb,
+        num_warps=4,
+    )
+    return out_fp8, out_scale_u8.view(torch.float8_e8m0fnu)
+

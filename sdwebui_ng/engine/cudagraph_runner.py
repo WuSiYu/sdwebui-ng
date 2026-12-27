@@ -307,11 +307,12 @@ class PreparedTrajectoryDenoiser:
         use_l2_persistence: bool = True,
         attn_backend: str = "cudnn_sdpa",
         enable_fp8: bool = False,
+        fp8_start_ratio: float = 0.0,
         enable_late_cfg: bool = False,
         late_cfg_start_ratio: float = 0.78,
         enable_deepcache: bool = False,
         deepcache_interval: int = 2,
-        deepcache_start_ratio: float = 0.2,
+        deepcache_start_ratio: float = 0.38,
         deepcache_end_ratio: float = 0.85,
         inpaint_keep_mask: torch.Tensor | None = None,
         enable_region_cache: bool = False,
@@ -334,6 +335,11 @@ class PreparedTrajectoryDenoiser:
         self.enable_fp8 = enable_fp8
 
         self.total_steps = max(1, len(sigmas) - 1)
+        self.fp8_start_step = (
+            int(self.total_steps * fp8_start_ratio)
+            if (enable_fp8 and fp8_start_ratio > 0.0 and self.total_steps >= 6)
+            else 0
+        )
         self.enable_late_cfg = enable_late_cfg and self.total_steps >= 8
         self.late_cfg_start_step = int(self.total_steps * late_cfg_start_ratio)
         self.enable_deepcache = enable_deepcache and self.total_steps >= 8
@@ -581,6 +587,7 @@ class PreparedTrajectoryDenoiser:
         kvs = br["kvs_cond"] if kind == "single_cond" else br["kvs_full"]
         has_mask = br["has_mask_cond"] if kind == "single_cond" else br["has_mask_full"]
         mask = br["mask_cond"] if kind == "single_cond" else br["mask_full"]
+        step_fp8 = self.enable_fp8 and (sched_step >= self.fp8_start_step)
 
         # Fast-Path for Whole-Picture Inpainting Dual-Rate Region Cache
         if self._region_bbox is not None:
@@ -613,7 +620,7 @@ class PreparedTrajectoryDenoiser:
                     cross_mask=br["mask_full"],
                     use_triton=self.use_triton,
                     attn_backend=self.attn_backend,
-                    enable_fp8=self.enable_fp8,
+                    enable_fp8=step_fp8,
                 )
                 self._region_kv_ready = True
                 out_buf = torch.empty_like(x_lat)
@@ -646,7 +653,7 @@ class PreparedTrajectoryDenoiser:
                     cross_mask=mask,
                     use_triton=self.use_triton,
                     attn_backend=self.attn_backend,
-                    enable_fp8=self.enable_fp8,
+                    enable_fp8=step_fp8,
                 )
                 fused_cfg_denoised(
                     eps_box.contiguous(),
@@ -670,7 +677,7 @@ class PreparedTrajectoryDenoiser:
                     cross_mask=mask,
                     use_triton=self.use_triton,
                     attn_backend=self.attn_backend,
-                    enable_fp8=self.enable_fp8,
+                    enable_fp8=step_fp8,
                 )
                 fused_cfg_denoised(
                     eps_box.contiguous(),
@@ -704,7 +711,7 @@ class PreparedTrajectoryDenoiser:
                 self.shared_deep_buf,
                 self.use_triton,
                 self.attn_backend,
-                self.enable_fp8,
+                step_fp8,
             )
             return out_buf
 
@@ -718,7 +725,7 @@ class PreparedTrajectoryDenoiser:
                 has_mask=has_mask,
                 use_triton=self.use_triton,
                 attn_backend=self.attn_backend,
-                enable_fp8=self.enable_fp8,
+                enable_fp8=step_fp8,
                 use_l2_persistence=self.use_l2_persistence,
                 shared_delta_buf=self.shared_delta_buf,
                 shared_deep_buf=self.shared_deep_buf,
@@ -747,7 +754,7 @@ class PreparedTrajectoryDenoiser:
                 self.shared_deep_buf,
                 self.use_triton,
                 self.attn_backend,
-                self.enable_fp8,
+                step_fp8,
             )
             return out_buf
 

@@ -10,6 +10,8 @@ from .triton_ops import (
     fused_layernorm,
     fused_nhwc_groupnorm_silu,
     fused_prepare_unet_input,
+    fused_quantize_fp8,
+    fused_quantize_mxfp8,
     fused_vae_to_uint8_rgb,
 )
 
@@ -22,6 +24,8 @@ __all__ = [
     "fused_layernorm",
     "fused_nhwc_groupnorm_silu",
     "fused_prepare_unet_input",
+    "fused_quantize_fp8",
+    "fused_quantize_mxfp8",
     "fused_vae_to_uint8_rgb",
     "get_l2_manager",
     "sage_attention_int8",

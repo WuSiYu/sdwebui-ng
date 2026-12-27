@@ -185,9 +185,9 @@ def main() -> None:
     opts.use_vae_cudagraph = True
     opts.use_l2_persistence = True
     opts.attention_backend = "cudnn_sdpa"
-    opts.enable_fp8_linear = False
+    opts.fp8_linear_mode = "off"
     opts.enable_late_cfg_cache = False
-    opts.enable_deepcache = False
+    opts.deepcache_mode = "off"
     pipe.ensure_loaded()
     _ = pipe.txt2img(p_base)  # capture CUDAGraph
     res_exact_1 = pipe.txt2img(p_base)
@@ -225,9 +225,9 @@ def main() -> None:
         f"| Speedup={res_eager_hr.elapsed_sec/res_sage_hr.elapsed_sec:.2f}x | PSNR_vs_Exact={m_sage['psnr_db']:.2f} dB"
     )
 
-    # D) Full Turbo: SageAttention-2 + Late-CFG + DeepCache + Blackwell FP8
-    opts.enable_deepcache = True
-    opts.enable_fp8_linear = True
+    # D) Full Turbo+: SageAttention-2 + Late-CFG + DeepCache (1:2) + Blackwell MXFP8
+    opts.deepcache_mode = "aggressive"
+    opts.fp8_linear_mode = "full"
     _ = pipe.txt2img(ref_params)  # capture Shallow & FP8 graphs
     res_turbo_hr = pipe.txt2img(ref_params)
     m_turbo = compute_metrics(res_exact_hr.images[0], res_turbo_hr.images[0])

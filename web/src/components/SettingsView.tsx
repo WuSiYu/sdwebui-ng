@@ -1,67 +1,131 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Loader2, SlidersHorizontal, Zap } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { PresetSpec } from "../types";
+import type { EngineStatus, PresetSpec } from "../types";
 
-export function getEnginePresetLabel(presetId: string, fallback?: string): string {
+export function getEnginePresetLabel(presetId: string, serverLabel?: string): string {
+  if (serverLabel && serverLabel.trim()) {
+    return serverLabel;
+  }
   switch (presetId) {
-    case "exact_fast":
+    case "fast":
       return "Triton + CUDAGraph, Fast";
-    case "sage_fast":
-      return "INT8 Attn + LateCFG, Turbo";
-    case "blackwell_turbo":
-      return "DeepCache + FP8, Ultra";
-    case "reference_eager":
+    case "fast_plus":
+      return "+ INT8 & Hires MXFP8, Fast+";
+    case "turbo":
+      return "+ DeepCache (1:1), Turbo";
+    case "turbo_plus":
+      return "Full MXFP8 + DC 1:2, Turbo+";
+    case "slow":
       return "Eager, Slow";
     default:
-      return fallback || presetId;
+      return presetId;
   }
+}
+
+function inferHardwareCaps(presets?: PresetSpec[], status?: EngineStatus) {
+  const supportsFp8 =
+    status?.supports_fp8_linear ??
+    (!presets || presets.length === 0 || presets.some((p) => p.label.includes("FP8")));
+  const isMxfp8 =
+    status?.supports_mxfp8 ??
+    (!presets || presets.length === 0 || presets.some((p) => p.label.includes("MXFP8")));
+  const hasSageInt8 =
+    status?.supports_sage_int8 ??
+    (!presets || !presets.some((p) => p.id === "fast_plus" && !p.label.includes("INT8")));
+  return { supportsFp8, isMxfp8, hasSageInt8 };
 }
 
 export function getEnginePresetDescription(
   presetId: string,
   t: (zh: string, en: string) => string,
-  compact = false
+  compact = false,
+  presets?: PresetSpec[],
+  status?: EngineStatus
 ): string {
+  const { supportsFp8, isMxfp8, hasSageInt8 } = inferHardwareCaps(presets, status);
+
   switch (presetId) {
-    case "exact_fast":
+    case "fast":
       return compact
         ? t(
-            "全精度加速默认 · 不做量化与跳步近似，显著提速",
-            "Default full-precision · Fused kernels & static CUDAGraph"
+            "全精度零近似默认 · 融合算子与静态图加速，无量化无跳步",
+            "Default full-precision · Fused kernels & CUDAGraph, zero skips"
           )
         : t(
-            "全精度加速默认 · 不做量化与跳步近似，靠算子融合与静态图显著提速",
-            "Default full-precision · No quantization or step skipping; major speedup via fused kernels & CUDAGraph"
+            "全精度零近似默认 · 不做量化与缓存跳过，靠 Triton 融合算子与静态 CUDAGraph 显著提速，适合严谨对照与最终归档",
+            "Default full-precision · Zero quantization or step skipping; major speedup via custom Triton fused kernels & static CUDAGraph"
           );
-    case "sage_fast":
+    case "fast_plus":
+      if (supportsFp8) {
+        const tag = isMxfp8 ? "1×32 硬件 MXFP8" : "硬件 FP8";
+        const tagEn = isMxfp8 ? "1×32 hardware MXFP8" : "hardware FP8";
+        return compact
+          ? t(
+              `零跳步精出主力 · INT8 注意力 + 尾步复用 + 仅 Hires 启用 ${isMxfp8 ? "MXFP8" : "FP8"}`,
+              `Zero-skip flagship · INT8 attention, LateCFG & Hires ${isMxfp8 ? "MXFP8" : "FP8"}`
+            )
+          : t(
+              `零跳步精出主力 · 常规尺寸与起稿阶段保持 FP16 锁定构图，Hires 放大与大图精修启用 ${tag}（全程不跳步），画质与一致性最高`,
+              `Zero-skip flagship · Keeps base pass in FP16 to lock composition while running Hires/high-res refinement on ${tagEn} with INT8 attention & LateCFG`
+            );
+      }
+      if (!hasSageInt8) {
+        return compact
+          ? t("零跳步高吞吐 · 融合算子与 68% 尾步引导复用", "Zero-skip high throughput · Fused ops & LateCFG reuse")
+          : t(
+              "零跳步高吞吐 · 在全精度融合算子基础上叠加 68% 尾步引导差值复用，全程不跳步，肉眼几乎无损",
+              "Zero-skip high throughput · Adds LateCFG 68% tail delta reuse on top of fused kernels with near-identical quality"
+            );
+      }
       return compact
         ? t(
-            "量化加速高吞吐 · INT8 注意力与尾步引导复用，大图更快",
-            "Quantized high throughput · INT8 attention & tail CFG reuse"
+            "零跳步精出主力 · INT8 注意力与 68% 尾步引导复用，大图高吞吐",
+            "Zero-skip flagship · INT8 attention & LateCFG 68% tail reuse"
           )
         : t(
-            "量化加速高吞吐 · 启用 INT8 注意力与尾步引导复用，高分辨率提速明显，画质接近全精度",
-            "Quantized high throughput · INT8 attention & tail CFG reuse; faster at high res with near-identical quality"
+            "零跳步精出主力 · 启用 INT8 注意力与 68% 尾步引导复用，全程不跳步，高分辨率提速明显且画质高度一致",
+            "Zero-skip flagship · Enables INT8 attention and LateCFG 68% tail delta reuse with zero skipped steps and high fidelity"
           );
-    case "blackwell_turbo":
+    case "turbo":
       return compact
         ? t(
-            "极限速度优先 · 叠加中段隔步特征缓存与 FP8",
-            "Maximum speed · Alternating DeepCache & FP8 linears"
+            "稳构图日常快出 · 起稿保 FP16 + 定型后 1:1 隔步特征缓存",
+            "Composition-locked fast tier · FP16 base framing + 1:1 DeepCache"
           )
         : t(
-            "极限速度优先 · 叠加中段隔步特征缓存与 FP8，牺牲少量局部细节换取最高吞吐",
-            "Maximum speed · Adds alternating DeepCache feature reuse & FP8 linears with minor detail trade-offs"
+            "稳构图日常快出 · 起稿阶段保持 FP16 锁住大构图（切回 Fast+ 不大变样），构图定型后启用保守 1:1 隔步深层特征缓存，兼顾高速与高还原",
+            "Composition-locked fast tier · Keeps base pass in FP16 so composition aligns with Fast+, adding conservative 1:1 post-framing DeepCache for fast daily use"
           );
-    case "reference_eager":
+    case "turbo_plus":
+      if (!supportsFp8) {
+        return compact
+          ? t(
+              "极限批量抽卡 · 启用 1:2 激进特征缓存（1算2跳）换取最高吞吐",
+              "Max-speed batch draft · Aggressive 1:2 DeepCache for seed exploration"
+            )
+          : t(
+              "极限批量抽卡 · 启用激进 1:2 深层特征缓存（1 步全算 + 2 步复用）与尾步引导复用，牺牲少量细纹换取最高吞吐，适合批量探构图与刷 Seed",
+              "Max-speed batch draft · Combines aggressive 1:2 DeepCache (1 full + 2 cached steps) with LateCFG reuse for maximum batch exploration throughput"
+            );
+      }
+      return compact
+        ? t(
+            `极限批量抽卡 · 全程${isMxfp8 ? " 1×32 MXFP8" : "硬件 FP8"} + 1:2 特征缓存（1算2跳）`,
+            `Max-speed batch draft · Full ${isMxfp8 ? "1×32 MXFP8" : "FP8"} & 1:2 DeepCache`
+          )
+        : t(
+            `极限批量抽卡 · 全程启用${isMxfp8 ? " 1×32 硬件 MXFP8" : "硬件 FP8"} 线性层并叠加激进 1:2 特征缓存（1 步全算 + 2 步复用），适合大批量快速探构图与刷 Seed`,
+            `Max-speed batch draft · Runs full-trajectory ${isMxfp8 ? "1×32 hardware MXFP8" : "hardware FP8"} linears with aggressive 1:2 DeepCache (1 full + 2 cached steps), ideal for batch seed exploration`
+          );
+    case "slow":
       return compact
         ? t(
             "未融合原生基线 · 纯 PyTorch 逐算子顺序执行（最慢）",
             "Unfused native baseline · Pure PyTorch eager execution"
           )
         : t(
-            "未融合原生基线 · 纯 PyTorch 逐算子顺序执行，贴近传统原版浮点累加路径（最慢）",
+            "未融合原生基线 · 纯 PyTorch 逐算子顺序执行，作为未优化的基准对照（最慢）",
             "Unfused native baseline · Pure PyTorch op-by-op eager execution for baseline comparison (slowest)"
           );
     default:
@@ -69,33 +133,37 @@ export function getEnginePresetDescription(
   }
 }
 
-export function detectEnginePresetId(d: Record<string, any>): string {
+export function detectEnginePresetId(d: Record<string, any>, supportsFp8 = true): string {
   const t = Boolean(d.use_triton_kernels);
   const cg = Boolean(d.use_cudagraph);
   const vcg = Boolean(d.use_vae_cudagraph);
   const l2 = Boolean(d.use_l2_persistence);
   const attn = String(d.attention_backend || "cudnn_sdpa");
   const lcfg = Boolean(d.enable_late_cfg_cache);
-  const dc = Boolean(d.enable_deepcache);
-  const fp8 = Boolean(d.enable_fp8_linear);
+  const fm = String(d.fp8_linear_mode || "off");
+  const dm = String(d.deepcache_mode || "off");
 
-  if (t && cg && vcg && l2 && attn === "cudnn_sdpa" && !lcfg && !dc && !fp8) {
-    return "exact_fast";
+  if (!t && !cg && !vcg && !l2 && attn === "cudnn_sdpa" && !lcfg && fm === "off" && dm === "off") {
+    return "slow";
   }
-  if (t && cg && vcg && l2 && attn === "sage_int8" && lcfg && !dc && !fp8) {
-    return "sage_fast";
+  if (!(t && cg && vcg && l2)) {
+    return "custom";
   }
-  if (t && cg && vcg && l2 && attn === "sage_int8" && lcfg && dc && fp8) {
-    return "blackwell_turbo";
+  if (attn === "cudnn_sdpa" && !lcfg && fm === "off" && dm === "off") {
+    return "fast";
   }
-  if (!t && !cg && !vcg && !l2 && attn === "cudnn_sdpa" && !lcfg && !dc && !fp8) {
-    return "reference_eager";
+  if (attn === "sage_int8" && lcfg) {
+    const wantHrFm = supportsFp8 ? "hires_only" : "off";
+    const wantFullFm = supportsFp8 ? "full" : "off";
+    if (fm === wantHrFm && dm === "off") return "fast_plus";
+    if (fm === wantHrFm && dm === "balanced") return "turbo";
+    if (fm === wantFullFm && dm === "aggressive") return "turbo_plus";
   }
   return "custom";
 }
 
-export function getEnginePresetPatch(presetId: string): Record<string, any> | null {
-  if (presetId === "exact_fast") {
+export function getEnginePresetPatch(presetId: string, supportsFp8 = true): Record<string, any> | null {
+  if (presetId === "fast") {
     return {
       use_triton_kernels: true,
       use_cudagraph: true,
@@ -103,11 +171,11 @@ export function getEnginePresetPatch(presetId: string): Record<string, any> | nu
       use_l2_persistence: true,
       attention_backend: "cudnn_sdpa",
       enable_late_cfg_cache: false,
-      enable_deepcache: false,
-      enable_fp8_linear: false,
+      fp8_linear_mode: "off",
+      deepcache_mode: "off",
     };
   }
-  if (presetId === "sage_fast") {
+  if (presetId === "fast_plus") {
     return {
       use_triton_kernels: true,
       use_cudagraph: true,
@@ -115,11 +183,12 @@ export function getEnginePresetPatch(presetId: string): Record<string, any> | nu
       use_l2_persistence: true,
       attention_backend: "sage_int8",
       enable_late_cfg_cache: true,
-      enable_deepcache: false,
-      enable_fp8_linear: false,
+      late_cfg_start_ratio: 0.68,
+      fp8_linear_mode: supportsFp8 ? "hires_only" : "off",
+      deepcache_mode: "off",
     };
   }
-  if (presetId === "blackwell_turbo") {
+  if (presetId === "turbo") {
     return {
       use_triton_kernels: true,
       use_cudagraph: true,
@@ -127,11 +196,25 @@ export function getEnginePresetPatch(presetId: string): Record<string, any> | nu
       use_l2_persistence: true,
       attention_backend: "sage_int8",
       enable_late_cfg_cache: true,
-      enable_deepcache: true,
-      enable_fp8_linear: true,
+      late_cfg_start_ratio: 0.68,
+      fp8_linear_mode: supportsFp8 ? "hires_only" : "off",
+      deepcache_mode: "balanced",
     };
   }
-  if (presetId === "reference_eager") {
+  if (presetId === "turbo_plus") {
+    return {
+      use_triton_kernels: true,
+      use_cudagraph: true,
+      use_vae_cudagraph: true,
+      use_l2_persistence: true,
+      attention_backend: "sage_int8",
+      enable_late_cfg_cache: true,
+      late_cfg_start_ratio: 0.68,
+      fp8_linear_mode: supportsFp8 ? "full" : "off",
+      deepcache_mode: "aggressive",
+    };
+  }
+  if (presetId === "slow") {
     return {
       use_triton_kernels: false,
       use_cudagraph: false,
@@ -139,8 +222,8 @@ export function getEnginePresetPatch(presetId: string): Record<string, any> | nu
       use_l2_persistence: false,
       attention_backend: "cudnn_sdpa",
       enable_late_cfg_cache: false,
-      enable_deepcache: false,
-      enable_fp8_linear: false,
+      fp8_linear_mode: "off",
+      deepcache_mode: "off",
     };
   }
   return null;
@@ -178,10 +261,11 @@ type SaveBadgeState = "idle" | "saving" | "saved";
 interface SettingsViewProps {
   options: Record<string, any>;
   presets: PresetSpec[];
+  status?: EngineStatus;
   onSave: (updates: Record<string, any>) => Promise<void>;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, onSave }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, status, onSave }) => {
   const { t } = useI18n();
   const [draft, setDraft] = useState<Record<string, any>>(() => ({ ...options }));
   const [cardSave, setCardSave] = useState<Record<CardSection, SaveBadgeState>>({
@@ -289,8 +373,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
     }, 450);
   };
 
-  const activeEnginePreset = detectEnginePresetId(draft);
+  const { supportsFp8 } = inferHardwareCaps(presets, status);
+  const activeEnginePreset = detectEnginePresetId(draft, supportsFp8);
   const activeRngPreset = detectRngPresetId(draft);
+  const activeFp8Mode = (draft.fp8_linear_mode || "off") as "off" | "hires_only" | "full";
+  const activeDcMode = (draft.deepcache_mode || "off") as "off" | "balanced" | "aggressive";
 
   const toggle = (k: string, section: CardSection) => {
     const nextVal = !Boolean(draft[k]);
@@ -362,32 +449,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
       key: "enable_late_cfg_cache",
       title: t("Late-CFG 缓存", "Late-CFG Tail Delta Cache"),
       desc: t(
-        "采样尾段（最后约 22% 低噪声步）构图已稳定，直接复用上一步正负向引导差值以省去一半分支计算；小至中幅提速（肉眼几乎无损）。",
-        "Reuses the previous CFG guidance delta during the final ~22% low-noise steps to skip the unconditional branch; small-to-medium speedup (visually near-lossless)."
-      ),
-    },
-    {
-      key: "enable_deepcache",
-      title: t("DeepCache 缓存", "DeepCache Feature Reuse"),
-      desc: t(
-        "采样中段隔步跳过 UNet 深层高通道模块，仅重算浅层高频纹理并复用上一步深层特征；大幅提速（画面高频细节与局部结构会有轻微变化）。",
-        "Skips deep UNet blocks on alternating middle steps by reusing cached semantic features while recomputing shallow high-res layers; large speedup (minor fine-detail/structure shift)."
-      ),
-    },
-    {
-      key: "enable_fp8_linear",
-      title: t("FP8 Transformer 线性层", "FP8 Transformer Linears"),
-      desc: t(
-        "调用 40 / 50 系显卡硬件 FP8 Tensor Core 执行注意力投影与 FFN 大矩阵乘；中幅提速（仅 Ada / Blackwell 架构生效，存在极轻微量化差异）。",
-        "Executes Transformer attention & FFN matrix multiplications on hardware FP8 Tensor Cores; medium speedup (Ada/Blackwell 40/50-series only, negligible quantization variance)."
-      ),
-    },
-    {
-      key: "show_tqdm",
-      title: t("终端显示进度条", "Terminal tqdm Progress Bar"),
-      desc: t(
-        "在服务端命令行实时输出 tqdm 采样步数进度条；不影响推理速度。",
-        "Prints live tqdm step progress bars in the server terminal; no effect on inference speed."
+        "采样后段（68% 步以后，Karras 噪声 σ < 0.45）构图与引导方向已高度稳定，直接复用上一步正负向引导差值以省去一半分支计算；中幅提速（实测对基准几乎零损）。",
+        "Reuses the previous CFG guidance delta during the final ~32% low-noise steps (Karras σ < 0.45) to skip the unconditional branch; medium speedup (near-zero fidelity loss)."
       ),
     },
   ];
@@ -417,7 +480,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
                   key={pr.id}
                   type="button"
                   onClick={() => {
-                    const patch = getEnginePresetPatch(pr.id);
+                    const patch = getEnginePresetPatch(pr.id, supportsFp8);
                     if (patch) applyImmediatePatch(patch, "engine");
                   }}
                   className={`px-3.5 py-2.5 rounded-xl border text-left transition cursor-pointer ${
@@ -436,14 +499,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
                         : "text-gray-400 dark:text-gray-500"
                     }`}
                   >
-                    {getEnginePresetDescription(pr.id, t, false)}
+                    {getEnginePresetDescription(pr.id, t, false, presets, status)}
                   </div>
                 </button>
               );
             })}
 
             <div
-              className={`sm:col-span-2 px-3.5 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 transition ${
+              className={`px-3.5 py-2.5 rounded-xl border flex flex-col justify-center transition ${
                 activeEnginePreset === "custom"
                   ? "border-amber-500/70 bg-amber-500/10 text-amber-700 dark:text-amber-300 shadow-2xs"
                   : "border-dashed border-[#dfe3eb] dark:border-white/10 text-gray-400 dark:text-gray-500"
@@ -453,7 +516,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
                 <SlidersHorizontal className="w-3.5 h-3.5" />
                 <span>{t("自定义", "Custom")}</span>
               </div>
-              <div className="text-[11px] opacity-85">
+              <div className="text-[11px] leading-snug mt-1 opacity-85">
                 {getEnginePresetDescription("custom", t, false)}
               </div>
             </div>
@@ -483,6 +546,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <div className="p-3 rounded-xl bg-white dark:bg-[#191d27] border border-[#eceef2] dark:border-white/8 space-y-1.5">
+            <label className="block font-medium text-gray-700 dark:text-gray-200">
+              {t("MXFP8 / FP8 线性层策略", "MXFP8 / FP8 Linear Strategy")}
+            </label>
+            <select
+              value={activeFp8Mode}
+              onChange={(e) => {
+                const fm = e.target.value as "off" | "hires_only" | "full";
+                applyImmediatePatch({ fp8_linear_mode: fm }, "engine");
+              }}
+              className="w-full h-8.5 px-2.5 rounded-lg bg-[#f8f9fb] dark:bg-[#141720] border border-[#e5e7ed] dark:border-white/10 outline-none"
+            >
+              <option value="off">{t("关闭 (全程 FP16)", "Off (Pure FP16)")}</option>
+              <option value="hires_only">
+                {t("仅 Hires 放大与大图精修 (稳构图)", "Hires & High-Res Refinement Only")}
+              </option>
+              <option value="full">
+                {t("全程启用 (含第一阶段起稿)", "Full Trajectory (All Passes)")}
+              </option>
+            </select>
+            <p className="text-[11px] text-gray-400 dark:text-gray-500 leading-relaxed">
+              {t(
+                "50 系启用单趟 Triton 1×32 硬件块缩放 MXFP8 满速管线（40 系自动走全局 FP8，30 系及更早自动跳过）。“仅 Hires”在起稿与常规尺寸保持 FP16 锁构图，兼顾提速与高还原；“全程启用”进一步压榨起稿耗时。",
+                "Runs 1-pass Triton 1×32 hardware block-scaled MXFP8 on 50-series (tensor FP8 on 40-series, auto-skipped on 30-series and older). 'Hires Only' keeps base framing in FP16 for faithful composition; 'Full' maximizes speed across all passes."
+              )}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-xl bg-white dark:bg-[#191d27] border border-[#eceef2] dark:border-white/8 space-y-1.5">
+            <label className="block font-medium text-gray-700 dark:text-gray-200">
+              {t("DeepCache 深层特征缓存", "DeepCache Feature Reuse")}
+            </label>
+            <select
+              value={activeDcMode}
+              onChange={(e) => {
+                const dm = e.target.value as "off" | "balanced" | "aggressive";
+                applyImmediatePatch({ deepcache_mode: dm }, "engine");
+              }}
+              className="w-full h-8.5 px-2.5 rounded-lg bg-[#f8f9fb] dark:bg-[#141720] border border-[#e5e7ed] dark:border-white/10 outline-none"
+            >
+              <option value="off">{t("关闭 (零跳步)", "Off (Zero Skipped Steps)")}</option>
+              <option value="balanced">
+                {t("保守 1:1 (1算1跳 · 稳构图)", "Balanced 1:1 (1 Full : 1 Skip)")}
+              </option>
+              <option value="aggressive">
+                {t("激进 1:2 (1算2跳 · 极限抽卡)", "Aggressive 1:2 (1 Full : 2 Skips)")}
+              </option>
+            </select>
+            <p className="text-[11px] text-gray-400 dark:text-gray-500 leading-relaxed">
+              {t(
+                "构图定型后跳过 UNet 深层高通道模块并复用深层语义特征，仅重算浅层高频纹理。“保守 1:1”中后段隔步复用，大幅提速且画质接近全算；“激进 1:2”每算 1 步连续复用 2 步，适合批量刷图探 Seed。",
+                "Reuses deep UNet semantic features while recomputing shallow layers after framing settles. 'Balanced 1:1' alternates skips for near-lossless high speed; 'Aggressive 1:2' reuses 2 steps per full step for maximum batch exploration throughput."
+              )}
+            </p>
+          </div>
+
           <div className="p-3 rounded-xl bg-white dark:bg-[#191d27] border border-[#eceef2] dark:border-white/8 space-y-1.5">
             <label className="block font-medium text-gray-700 dark:text-gray-200">
               {t("Self-Attention 后端", "Self-Attention Backend")}

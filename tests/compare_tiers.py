@@ -49,12 +49,11 @@ def main() -> None:
     p = params_from_infotext(parse_generation_parameters(read_png_parameters(target_path)))
 
     configs = [
-        ("1. Exact-Fast (Default)", dict(attn="cudnn_sdpa", late_cfg=False, deepcache=False, fp8=False)),
-        ("2. SageAttn-2 Only", dict(attn="sage_int8", late_cfg=False, deepcache=False, fp8=False)),
-        ("3. Sage-Fast (Sage+LateCFG)", dict(attn="sage_int8", late_cfg=True, deepcache=False, fp8=False)),
-        ("4. FP8 Linear Only", dict(attn="cudnn_sdpa", late_cfg=False, deepcache=False, fp8=True)),
-        ("5. DeepCache Only", dict(attn="cudnn_sdpa", late_cfg=False, deepcache=True, fp8=False)),
-        ("6. Blackwell-Turbo (All-On)", dict(attn="sage_int8", late_cfg=True, deepcache=True, fp8=True)),
+        ("1. Fast (Default)", dict(attn="cudnn_sdpa", late_cfg=False, deepcache="off", fp8="off")),
+        ("2. SageAttn-2 Only", dict(attn="sage_int8", late_cfg=False, deepcache="off", fp8="off")),
+        ("3. Fast+ (INT8+LateCFG+HiresMX)", dict(attn="sage_int8", late_cfg=True, deepcache="off", fp8="hires_only")),
+        ("4. Turbo (1:1 DeepCache)", dict(attn="sage_int8", late_cfg=True, deepcache="balanced", fp8="hires_only")),
+        ("5. Turbo+ (Full MX + 1:2 DC)", dict(attn="sage_int8", late_cfg=True, deepcache="aggressive", fp8="full")),
     ]
 
     results: list[tuple[str, Image.Image, float]] = [("0. Legacy A1111 Original", old_im, 0.0)]
@@ -70,8 +69,8 @@ def main() -> None:
         opts.use_l2_persistence = True
         opts.attention_backend = str(cfg["attn"])
         opts.enable_late_cfg_cache = bool(cfg["late_cfg"])
-        opts.enable_deepcache = bool(cfg["deepcache"])
-        opts.enable_fp8_linear = bool(cfg["fp8"])
+        opts.deepcache_mode = str(cfg["deepcache"])
+        opts.fp8_linear_mode = str(cfg["fp8"])
 
         _ = pipe.txt2img(p)  # warmup / graph capture
         t0 = time.perf_counter()

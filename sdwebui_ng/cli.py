@@ -42,11 +42,12 @@ def create_full_app(preload: bool = True) -> FastAPI:
         if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
             torch.backends.cuda.matmul.allow_fp16_accumulation = True
         wsl_tag = " [WSL2]" if hw.is_wsl else ""
+        fp8_mode = "MXFP8" if hw.supports_mxfp8 else str(hw.supports_fp8_linear)
         print(
             f"[sdwebui-ng] GPU: {hw.device_name}{wsl_tag} ({hw.arch_family} {hw.cc_tag}, "
             f"{hw.vram_total_gb}GB VRAM, {hw.l2_cache_mb}MB L2, {hw.sm_count} SMs) | "
             f"BF16={hw.supports_bf16} Triton={hw.supports_triton_ops} SageINT8={hw.supports_sage_int8} "
-            f"FP8={hw.supports_fp8_linear} L2Pin={hw.supports_l2_persistence}"
+            f"FP8={fp8_mode} L2Pin={hw.supports_l2_persistence}"
         )
         if hw.triton_disabled_reason:
             print(

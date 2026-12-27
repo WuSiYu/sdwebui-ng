@@ -37,50 +37,87 @@ from sdwebui_ng.ui.image_browser import BROWSER_SOURCES, ImageBrowserIndex
 
 THUMB_CACHE_DIR = WORKSPACE_ROOT / ".cache" / "thumbs"
 
-def _build_preset_specs() -> list[dict[str, str]]:
+def _build_preset_specs(hw=None) -> list[dict[str, str]]:
+    hw = hw or get_hardware_profile()
+    if hw.supports_mxfp8:
+        fast_plus_label = "+ INT8 & Hires MXFP8, Fast+"
+        turbo_plus_label = "Full MXFP8 + DC 1:2, Turbo+"
+    elif hw.supports_fp8_linear:
+        fast_plus_label = "+ INT8 & Hires FP8, Fast+"
+        turbo_plus_label = "Full FP8 + DC 1:2, Turbo+"
+    elif hw.supports_sage_int8:
+        fast_plus_label = "+ INT8 Attn & LateCFG, Fast+"
+        turbo_plus_label = "+ DeepCache (1:2), Turbo+"
+    else:
+        fast_plus_label = "+ LateCFG Cache, Fast+"
+        turbo_plus_label = "+ DeepCache (1:2), Turbo+"
+
     return [
         {
-            "id": "exact_fast",
+            "id": "fast",
             "label": "Triton + CUDAGraph, Fast",
             "subtitle": "Default full-precision · Fused kernels & static CUDAGraph",
         },
         {
-            "id": "sage_fast",
-            "label": "INT8 Attn + LateCFG, Turbo",
-            "subtitle": "Quantized high throughput · INT8 attention & tail CFG reuse",
+            "id": "fast_plus",
+            "label": fast_plus_label,
+            "subtitle": "Zero-skip flagship · INT8 attention, LateCFG 68%, and Hires MXFP8/FP8",
         },
         {
-            "id": "blackwell_turbo",
-            "label": "DeepCache + FP8, Ultra",
-            "subtitle": "Maximum speed · Alternating DeepCache feature reuse & FP8 linears",
+            "id": "turbo",
+            "label": "+ DeepCache (1:1), Turbo",
+            "subtitle": "Composition-locked fast tier · FP16 base framing + 1:1 post-framing DeepCache",
         },
         {
-            "id": "reference_eager",
+            "id": "turbo_plus",
+            "label": turbo_plus_label,
+            "subtitle": "Maximum speed batch draft · Full-pass MXFP8/FP8 & 1:2 DeepCache",
+        },
+        {
+            "id": "slow",
             "label": "Eager, Slow",
             "subtitle": "Unfused native baseline · Pure PyTorch op-by-op execution",
         },
     ]
 
 
-def _detect_preset_id(opts) -> str:
-    """Strict 8-field signature check; any manual deviation maps cleanly to `'custom'`."""
-    sig = (
-        bool(opts.use_triton_kernels),
-        bool(opts.use_cudagraph),
-        bool(opts.use_vae_cudagraph),
-        bool(opts.use_l2_persistence),
-        str(opts.attention_backend),
-        bool(opts.enable_late_cfg_cache),
-        bool(opts.enable_deepcache),
-        bool(opts.enable_fp8_linear),
+def _detect_preset_id(opts, hw=None) -> str:
+    """Strict 8-field signature check across all 5 unified tiers; manual deviations map to `'custom'`."""
+    hw = hw or get_hardware_profile()
+    fm = str(opts.fp8_linear_mode)
+    dm = str(opts.deepcache_mode)
+    base_on = (
+        bool(opts.use_triton_kernels)
+        and bool(opts.use_cudagraph)
+        and bool(opts.use_vae_cudagraph)
+        and bool(opts.use_l2_persistence)
     )
-    exact_map = {
-        (True, True, True, True, "cudnn_sdpa", False, False, False): "exact_fast",
-        (True, True, True, True, "sage_int8", True, False, False): "sage_fast",
-        (True, True, True, True, "sage_int8", True, True, True): "blackwell_turbo",
-        (False, False, False, False, "cudnn_sdpa", False, False, False): "reference_eager",
-    }
-    return exact_map.get(sig, "custom")
+    base_off = (
+        not bool(opts.use_triton_kernels)
+        and not bool(opts.use_cudagraph)
+        and not bool(opts.use_vae_cudagraph)
+        and not bool(opts.use_l2_persistence)
+    )
+    attn = str(opts.attention_backend)
+    lcfg = bool(opts.enable_late_cfg_cache)
+
+    if base_off and attn == "cudnn_sdpa" and not lcfg and fm == "off" and dm == "off":
+        return "slow"
+    if not base_on:
+        return "custom"
+    if attn == "cudnn_sdpa" and not lcfg and fm == "off" and dm == "off":
+        return "fast"
+
+    if attn == "sage_int8" and lcfg:
+        want_hr_fm = "hires_only" if hw.supports_fp8_linear else "off"
+        want_full_fm = "full" if hw.supports_fp8_linear else "off"
+        if fm == want_hr_fm and dm == "off":
+            return "fast_plus"
+        if fm == want_hr_fm and dm == "balanced":
+            return "turbo"
+        if fm == want_full_fm and dm == "aggressive":
+            return "turbo_plus"
+    return "custom"
 
 
 def _detect_rng_preset_id(opts) -> str:
@@ -282,12 +319,17 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             flags.append("SageINT8")
         else:
             flags.append("SDPA")
+        fm = opts.fp8_linear_mode
+        dm = opts.deepcache_mode
         if opts.enable_late_cfg_cache:
             flags.append("LateCFG")
-        if opts.enable_deepcache:
-            flags.append("DeepCache")
-        if opts.enable_fp8_linear and hw.supports_fp8_linear:
-            flags.append("FP8")
+        if dm == "aggressive":
+            flags.append("DC-1:2")
+        elif dm == "balanced":
+            flags.append("DC-1:1")
+        if fm != "off" and hw.supports_fp8_linear:
+            fp8_tag = "MXFP8" if hw.supports_mxfp8 else "FP8"
+            flags.append(f"{fp8_tag}-HR" if fm == "hires_only" else fp8_tag)
         if hw.offload_clip_to_cpu:
             flags.append("CLIP-Offload")
         _ckpt_list, active_ckpt = _resolve_valid_checkpoints(pm)
@@ -301,9 +343,12 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             "vae": opts.sd_vae,
             "vae_shorthash": (b.vae_shorthash or "") if b else "",
             "loaded": b is not None,
-            "preset_id": _detect_preset_id(opts),
+            "preset_id": _detect_preset_id(opts, hw),
             "rng_preset_id": _detect_rng_preset_id(opts),
             "engine_flags": flags,
+            "supports_fp8_linear": hw.supports_fp8_linear,
+            "supports_mxfp8": hw.supports_mxfp8,
+            "supports_sage_int8": hw.supports_sage_int8,
         }
 
     @router.get("/bootstrap")
@@ -447,42 +492,75 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         pm = _pipe()
         opts = pm.opts
         pid = req.preset_id
-        if pid == "exact_fast":
-            opts.use_triton_kernels = True
-            opts.use_cudagraph = True
-            opts.use_vae_cudagraph = True
-            opts.use_l2_persistence = True
-            opts.attention_backend = "cudnn_sdpa"
-            opts.enable_late_cfg_cache = False
-            opts.enable_deepcache = False
-            opts.enable_fp8_linear = False
-        elif pid == "sage_fast":
-            opts.use_triton_kernels = True
-            opts.use_cudagraph = True
-            opts.use_vae_cudagraph = True
-            opts.use_l2_persistence = True
-            opts.attention_backend = "sage_int8"
-            opts.enable_late_cfg_cache = True
-            opts.enable_deepcache = False
-            opts.enable_fp8_linear = False
-        elif pid == "blackwell_turbo":
-            opts.use_triton_kernels = True
-            opts.use_cudagraph = True
-            opts.use_vae_cudagraph = True
-            opts.use_l2_persistence = True
-            opts.attention_backend = "sage_int8"
-            opts.enable_late_cfg_cache = True
-            opts.enable_deepcache = True
-            opts.enable_fp8_linear = True
-        elif pid == "reference_eager":
-            opts.use_triton_kernels = False
-            opts.use_cudagraph = False
-            opts.use_vae_cudagraph = False
-            opts.use_l2_persistence = False
-            opts.attention_backend = "cudnn_sdpa"
-            opts.enable_late_cfg_cache = False
-            opts.enable_deepcache = False
-            opts.enable_fp8_linear = False
+        hw = get_hardware_profile()
+        if pid == "fast":
+            opts.update_from_dict(
+                {
+                    "use_triton_kernels": True,
+                    "use_cudagraph": True,
+                    "use_vae_cudagraph": True,
+                    "use_l2_persistence": True,
+                    "attention_backend": "cudnn_sdpa",
+                    "enable_late_cfg_cache": False,
+                    "fp8_linear_mode": "off",
+                    "deepcache_mode": "off",
+                }
+            )
+        elif pid == "fast_plus":
+            opts.update_from_dict(
+                {
+                    "use_triton_kernels": True,
+                    "use_cudagraph": True,
+                    "use_vae_cudagraph": True,
+                    "use_l2_persistence": True,
+                    "attention_backend": "sage_int8",
+                    "enable_late_cfg_cache": True,
+                    "late_cfg_start_ratio": 0.68,
+                    "fp8_linear_mode": "hires_only" if hw.supports_fp8_linear else "off",
+                    "deepcache_mode": "off",
+                }
+            )
+        elif pid == "turbo":
+            opts.update_from_dict(
+                {
+                    "use_triton_kernels": True,
+                    "use_cudagraph": True,
+                    "use_vae_cudagraph": True,
+                    "use_l2_persistence": True,
+                    "attention_backend": "sage_int8",
+                    "enable_late_cfg_cache": True,
+                    "late_cfg_start_ratio": 0.68,
+                    "fp8_linear_mode": "hires_only" if hw.supports_fp8_linear else "off",
+                    "deepcache_mode": "balanced",
+                }
+            )
+        elif pid == "turbo_plus":
+            opts.update_from_dict(
+                {
+                    "use_triton_kernels": True,
+                    "use_cudagraph": True,
+                    "use_vae_cudagraph": True,
+                    "use_l2_persistence": True,
+                    "attention_backend": "sage_int8",
+                    "enable_late_cfg_cache": True,
+                    "late_cfg_start_ratio": 0.68,
+                    "fp8_linear_mode": "full" if hw.supports_fp8_linear else "off",
+                    "deepcache_mode": "aggressive",
+                }
+            )
+        elif pid == "slow":
+            opts.update_from_dict(
+                {
+                    "use_triton_kernels": False,
+                    "use_cudagraph": False,
+                    "use_vae_cudagraph": False,
+                    "use_l2_persistence": False,
+                    "attention_backend": "cudnn_sdpa",
+                    "enable_late_cfg_cache": False,
+                    "fp8_linear_mode": "off",
+                    "deepcache_mode": "off",
+                }
+            )
         else:
             raise HTTPException(status_code=400, detail=f"Unknown preset_id: {pid}")
         opts.save()

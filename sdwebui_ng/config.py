@@ -50,14 +50,11 @@ class EngineOptions:
     use_cudagraph: bool = True
     use_vae_cudagraph: bool = True
     use_l2_persistence: bool = True
-    attention_backend: str = "cudnn_sdpa"  # "cudnn_sdpa" (Exact-Fast) or "sage_int8" (SageAttention-2)
-    enable_fp8_linear: bool = False  # Blackwell FP8 (_scaled_mm) FFN/Linear turbo
-    enable_late_cfg_cache: bool = False  # Reuse CFG delta in final 25% low-sigma steps
-    late_cfg_start_ratio: float = 0.78
-    enable_deepcache: bool = False  # Reuse deep 1280-ch features on alternating middle steps
-    deepcache_interval: int = 2
-    deepcache_start_ratio: float = 0.2
-    deepcache_end_ratio: float = 0.85
+    attention_backend: str = "cudnn_sdpa"  # "cudnn_sdpa" or "sage_int8"
+    fp8_linear_mode: str = "off"  # "off" | "hires_only" | "full"
+    enable_late_cfg_cache: bool = False
+    late_cfg_start_ratio: float = 0.68
+    deepcache_mode: str = "off"  # "off" | "balanced" (1:1) | "aggressive" (1:2)
 
     # Output & Saving
     samples_save: bool = True
@@ -103,16 +100,20 @@ class EngineOptions:
         return {k: v for k, v in asdict(self).items() if not k.startswith("_")}
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        transient_dirs = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir"}
-        return {k: v for k, v in self.to_dict().items() if k not in transient_dirs}
+        transient_keys = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir", "show_tqdm"}
+        return {k: v for k, v in self.to_dict().items() if k not in transient_keys}
 
     def update_from_dict(self, data: dict[str, Any]) -> None:
-        transient_dirs = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir"}
+        transient_keys = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir", "show_tqdm"}
         for k, v in data.items():
-            if k.startswith("_") or k in transient_dirs:
+            if k.startswith("_") or k in transient_keys:
                 continue
             if hasattr(self, k):
                 setattr(self, k, v)
+        if self.fp8_linear_mode not in ("off", "hires_only", "full"):
+            self.fp8_linear_mode = "off"
+        if self.deepcache_mode not in ("off", "balanced", "aggressive"):
+            self.deepcache_mode = "off"
 
     def save(self, path: Path | None = None) -> None:
         target = path or self._config_path

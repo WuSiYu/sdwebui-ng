@@ -19,6 +19,9 @@ export interface EngineStatus {
   preset_id: string;
   rng_preset_id?: string;
   engine_flags: string[];
+  supports_fp8_linear?: boolean;
+  supports_mxfp8?: boolean;
+  supports_sage_int8?: boolean;
 }
 
 export interface PresetSpec {

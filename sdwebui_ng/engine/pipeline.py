@@ -236,8 +236,13 @@ class SDXLPipelineManager:
     def _eff_l2(self) -> bool:
         return bool(self.opts.use_l2_persistence and self.hw.supports_l2_persistence)
 
-    def _eff_fp8(self) -> bool:
-        return bool(self.opts.enable_fp8_linear and self.hw.supports_fp8_linear)
+    def _eff_fp8_mode(self) -> str:
+        if not self.hw.supports_fp8_linear:
+            return "off"
+        return self.opts.fp8_linear_mode if self.opts.fp8_linear_mode in ("hires_only", "full") else "off"
+
+    def _eff_dc_mode(self) -> str:
+        return self.opts.deepcache_mode if self.opts.deepcache_mode in ("balanced", "aggressive") else "off"
 
     def _eff_attn_backend(self) -> str:
         if self.opts.attention_backend == "sage_int8" and not self.hw.supports_sage_int8:
@@ -638,6 +643,21 @@ class SDXLPipelineManager:
                         ]
 
                     t_u0 = time.perf_counter()
+                    fp8_mode = self._eff_fp8_mode()
+                    dc_mode = self._eff_dc_mode()
+                    # In `hires_only` (`Fast+` & `Turbo`), Pass-1 / non-Hires stays pure FP16 to lock 100% of framing;
+                    # in `full` (`Turbo+`), Pass-1 also runs MXFP8/FP8 from step 0 (zero mid-pass precision jump).
+                    pass1_fp8 = fp8_mode == "full"
+                    pass1_dc = dc_mode != "off"
+                    if dc_mode == "aggressive":
+                        pass1_dc_int, pass1_dc_start, pass1_dc_end = 3, 0.36, 0.88
+                    elif dc_mode == "balanced":
+                        pass1_dc_int = 2
+                        pass1_dc_start = 0.50 if p.enable_hr else 0.38
+                        pass1_dc_end = 0.85
+                    else:
+                        pass1_dc_int, pass1_dc_start, pass1_dc_end = 2, 0.38, 0.85
+
                     traj1 = PreparedTrajectoryDenoiser(
                         runner=self.runner,
                         schedule=self.schedule,
@@ -653,13 +673,14 @@ class SDXLPipelineManager:
                         use_triton=self._eff_triton(),
                         use_l2_persistence=self._eff_l2(),
                         attn_backend=self._eff_attn_backend(),
-                        enable_fp8=self._eff_fp8(),
+                        enable_fp8=pass1_fp8,
+                        fp8_start_ratio=0.0,
                         enable_late_cfg=self.opts.enable_late_cfg_cache,
                         late_cfg_start_ratio=self.opts.late_cfg_start_ratio,
-                        enable_deepcache=self.opts.enable_deepcache,
-                        deepcache_interval=self.opts.deepcache_interval,
-                        deepcache_start_ratio=self.opts.deepcache_start_ratio,
-                        deepcache_end_ratio=self.opts.deepcache_end_ratio,
+                        enable_deepcache=pass1_dc,
+                        deepcache_interval=pass1_dc_int,
+                        deepcache_start_ratio=pass1_dc_start,
+                        deepcache_end_ratio=pass1_dc_end,
                     )
 
                     step_base = it * total_steps_per_iter
@@ -769,6 +790,12 @@ class SDXLPipelineManager:
                         hr_noise = hr_rng.next()
                         if len(hr_sigmas) > 1:
                             xi = samples + hr_noise * float(hr_sigmas[0].item())
+                            hr_fp8 = fp8_mode in ("hires_only", "full")
+                            hr_dc = dc_mode != "off"
+                            if dc_mode == "aggressive":
+                                hr_dc_int, hr_dc_start, hr_dc_end = 3, 0.24, 0.88
+                            else:
+                                hr_dc_int, hr_dc_start, hr_dc_end = 2, 0.38, 0.85
                             traj_hr = PreparedTrajectoryDenoiser(
                                 runner=self.runner,
                                 schedule=self.schedule,
@@ -784,13 +811,14 @@ class SDXLPipelineManager:
                                 use_triton=self._eff_triton(),
                                 use_l2_persistence=self._eff_l2(),
                                 attn_backend=self._eff_attn_backend(),
-                                enable_fp8=self._eff_fp8(),
+                                enable_fp8=hr_fp8,
+                                fp8_start_ratio=0.0,
                                 enable_late_cfg=self.opts.enable_late_cfg_cache,
                                 late_cfg_start_ratio=self.opts.late_cfg_start_ratio,
-                                enable_deepcache=self.opts.enable_deepcache,
-                                deepcache_interval=self.opts.deepcache_interval,
-                                deepcache_start_ratio=self.opts.deepcache_start_ratio,
-                                deepcache_end_ratio=self.opts.deepcache_end_ratio,
+                                enable_deepcache=hr_dc,
+                                deepcache_interval=hr_dc_int,
+                                deepcache_start_ratio=hr_dc_start,
+                                deepcache_end_ratio=hr_dc_end,
                             )
 
                             pbar_hr = tqdm(
@@ -1208,6 +1236,19 @@ class SDXLPipelineManager:
                         samples = x0_work
                     else:
                         xi = x0_work + noise * float(sigma_sched[0].item())
+                        fp8_mode_i2i = self._eff_fp8_mode()
+                        dc_mode_i2i = self._eff_dc_mode()
+                        i2i_fp8 = (fp8_mode_i2i == "full") or (
+                            fp8_mode_i2i == "hires_only" and w_px * h_px >= 2_000_000 and p.denoising_strength <= 0.90
+                        )
+                        i2i_dc = dc_mode_i2i != "off"
+                        if dc_mode_i2i == "aggressive":
+                            i2i_dc_int = 3
+                            i2i_dc_start = 0.24 if p.denoising_strength <= 0.85 else 0.36
+                            i2i_dc_end = 0.88
+                        else:
+                            i2i_dc_int, i2i_dc_start, i2i_dc_end = 2, 0.38, 0.85
+
                         traj = PreparedTrajectoryDenoiser(
                             runner=self.runner,
                             schedule=self.schedule,
@@ -1245,13 +1286,14 @@ class SDXLPipelineManager:
                             use_triton=self._eff_triton(),
                             use_l2_persistence=self._eff_l2(),
                             attn_backend=self._eff_attn_backend(),
-                            enable_fp8=self._eff_fp8(),
+                            enable_fp8=i2i_fp8,
+                            fp8_start_ratio=0.0,
                             enable_late_cfg=self.opts.enable_late_cfg_cache,
                             late_cfg_start_ratio=self.opts.late_cfg_start_ratio,
-                            enable_deepcache=self.opts.enable_deepcache,
-                            deepcache_interval=self.opts.deepcache_interval,
-                            deepcache_start_ratio=self.opts.deepcache_start_ratio,
-                            deepcache_end_ratio=self.opts.deepcache_end_ratio,
+                            enable_deepcache=i2i_dc,
+                            deepcache_interval=i2i_dc_int,
+                            deepcache_start_ratio=i2i_dc_start,
+                            deepcache_end_ratio=i2i_dc_end,
                             inpaint_keep_mask=latent_keep_mask if (has_mask and crop_box is None) else None,
                             enable_region_cache=bool(p.inpaint_region_cache and has_mask and crop_box is None),
                         )

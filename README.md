@@ -43,7 +43,7 @@ At startup, `sdwebui-ng` probes compute capability, total VRAM, L2 cache capacit
 | `BF16` + Split-D `512` Triton VAE FlashAttention | Yes | Yes | Yes | Auto `FP32` Tiled VAE |
 | `SageAttention-2` `INT8` Tensor Core Attention | Yes | Yes | Yes | Auto `FP16` Cutlass SDPA |
 | L2 Cache Persistence Pinning (`>= 32 MB` L2) | Yes (`96 MB`) | Yes (`36–72 MB`) | Auto-skipped (`4–6 MB`) | Auto-skipped (`4–6 MB`) |
-| Hardware `FP8` Transformer Linears (`_scaled_mm`) | Yes | Yes | Auto-skipped | Auto-skipped |
+| Hardware `MXFP8` / `FP8` Transformer Linears (`_scaled_mm`) | `1×32 MXFP8` | Tensor `FP8` | Auto-skipped | Auto-skipped |
 
 *VRAM Tiering*: GPUs with `8–10 GB` VRAM automatically offload dual CLIP text encoders back to system memory after the ~15 ms prompt encoding phase (freeing `1.3 GB` VRAM before UNet execution) and tighten Seamless Tiled VAE thresholds.
 
@@ -125,11 +125,12 @@ docker run --gpus all -p 7860:7860 \
 
 ## Acceleration Presets
 
-Switch presets at runtime from the left sidebar without restarting:
+Switch unified presets at runtime from the left sidebar or Settings without restarting (hardware-specific features such as `1×32 MXFP8`, `FP8`, `SageAttention INT8`, and L2 pinning adapt automatically to your GPU architecture):
 
-- **`Triton + CUDAGraph, Fast` (Default)**: Full-precision acceleration without quantization or step skipping (`cuDNN/SDPA` + custom Triton fused kernels + shared-pool `CUDAGraph` + L2 cache persistence where supported).
-- **`INT8 Attn + LateCFG, Turbo`**: Enables `SageAttention-2 INT8` (`sm_80+`) and `Late-CFG` tail delta reuse for high-throughput high-resolution generation.
-- **`DeepCache + FP8, Ultra`**: Combines `SageAttention-2 INT8`, `Late-CFG`, `DeepCache` alternating feature reuse, and hardware `FP8` Transformer linears (`sm_89+`) for maximum throughput.
+- **`Triton + CUDAGraph, Fast` (Default)**: Full-precision zero-approximation execution (`cuDNN/SDPA` + custom Triton fused kernels + shared-pool `CUDAGraph` + L2 cache persistence where supported).
+- **`+ INT8 & Hires MXFP8, Fast+`** *(shown as `+ INT8 & Hires FP8, Fast+` on RTX 40-series, `+ INT8 Attn & LateCFG, Fast+` on RTX 30-series / A4000)*: Zero-skip flagship quality tier combining `SageAttention-2 INT8` (`sm_80+`), `Late-CFG` (`68%` low-sigma tail delta reuse), and hardware `1×32 MXFP8` / `FP8` linears exclusively on Hires.fix & high-resolution refinement passes while keeping base passes in `FP16` to lock composition.
+- **`+ DeepCache (1:1), Turbo`**: Composition-locked fast daily tier adding conservative post-framing `1:1` (`1` full : `1` cached) `DeepCache` while preserving `FP16` base framing so compositions align closely with `Fast+`.
+- **`Full MXFP8 + DC 1:2, Turbo+`** *(shown as `Full FP8 + DC 1:2, Turbo+` on RTX 40-series, `+ DeepCache (1:2), Turbo+` on pre-Ada GPUs)*: Maximum-throughput batch exploration tier combining full-trajectory `1×32 MXFP8` / `FP8` linears with aggressive `1:2` (`1` full : `2` cached) `DeepCache` for rapid multi-image seed discovery.
 - **`Eager, Slow`**: Unfused native PyTorch op-by-op eager execution for baseline benchmarking and debugging.
 
 ---
