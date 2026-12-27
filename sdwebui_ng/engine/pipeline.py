@@ -378,7 +378,7 @@ class SDXLPipelineManager:
             u8_gpu = ((decoded.permute(0, 2, 3, 1).float() * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).to(torch.uint8).contiguous()
         del decoded
 
-        if self._copy_stream is not None and decoded.is_cuda:
+        if self._copy_stream is not None and u8_gpu.is_cuda:
             main_stream = torch.cuda.current_stream(self.device)
             self._copy_stream.wait_stream(main_stream)
             pinned_cpu = torch.empty(u8_gpu.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
