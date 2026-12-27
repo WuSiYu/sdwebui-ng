@@ -12,6 +12,11 @@ from typing import Any
 from sdwebui_ng import __version__
 from sdwebui_ng.hardware import get_hardware_profile
 
+# Guard against inherited umask 0000 creating world-writable 0777 directories and 0666 files
+_INHERITED_UMASK = os.umask(0o022)
+if _INHERITED_UMASK != 0:
+    os.umask(_INHERITED_UMASK)
+
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 LEGACY_WEBUI_ROOT = Path(os.environ.get("SDWEBUI_LEGACY_ROOT", os.path.expanduser("~/stable-diffusion-webui")))
@@ -71,33 +76,54 @@ class EngineOptions:
     show_tqdm: bool = True
 
     # Runtime Directories (resolved from CLI flags or host auto-detection; not persisted into config.json)
-    models_dir: str = field(
-        default_factory=lambda: str(
-            LEGACY_WEBUI_ROOT / "models" if (LEGACY_WEBUI_ROOT / "models").exists() else WORKSPACE_ROOT / "models"
-        )
+    models_dir: str = field(default_factory=lambda: str(WORKSPACE_ROOT / "models"))
+    embeddings_dir: str = field(default_factory=lambda: str(WORKSPACE_ROOT / "embeddings"))
+    legacy_models_dir: str = field(
+        default_factory=lambda: str(LEGACY_WEBUI_ROOT / "models") if (LEGACY_WEBUI_ROOT / "models").is_dir() else ""
     )
-    embeddings_dir: str = field(
-        default_factory=lambda: str(
-            LEGACY_WEBUI_ROOT / "embeddings"
-            if (LEGACY_WEBUI_ROOT / "embeddings").exists()
-            else WORKSPACE_ROOT / "embeddings"
+    legacy_embeddings_dir: str = field(
+        default_factory=lambda: (
+            str(LEGACY_WEBUI_ROOT / "embeddings") if (LEGACY_WEBUI_ROOT / "embeddings").is_dir() else ""
         )
     )
     outputs_dir: str = field(default_factory=lambda: str(WORKSPACE_ROOT / "outputs"))
     legacy_outputs_dir: str = field(default_factory=lambda: str(LEGACY_WEBUI_ROOT / "outputs"))
     _config_path: Path | None = field(default=None, init=False, repr=False, compare=False)
+    _explicit_a1111_dir: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def model_search_dirs(self) -> list[Path]:
+        """Returns ordered model roots: own `models_dir` first, plus legacy A1111 `models/` when applicable."""
+        primary = Path(self.models_dir)
+        dirs: list[Path] = [primary]
+        if self.legacy_models_dir and (primary == WORKSPACE_ROOT / "models" or self._explicit_a1111_dir):
+            leg = Path(self.legacy_models_dir)
+            if leg != primary and leg.is_dir():
+                dirs.append(leg)
+        return dirs
+
+    def lora_search_dirs(self) -> list[Path]:
+        return [d / "Lora" for d in self.model_search_dirs()]
+
+    def embedding_search_dirs(self) -> list[Path]:
+        primary = Path(self.embeddings_dir)
+        dirs: list[Path] = [primary]
+        if self.legacy_embeddings_dir and (primary == WORKSPACE_ROOT / "embeddings" or self._explicit_a1111_dir):
+            leg = Path(self.legacy_embeddings_dir)
+            if leg != primary and leg.is_dir():
+                dirs.append(leg)
+        return dirs
 
     def ensure_local_dirs(self) -> None:
-        """Ensures local workspace model/output directories exist without touching read-only external mounts."""
+        """Ensures local workspace model/output directories exist (0755) without touching external mounts."""
         mroot = Path(self.models_dir)
         if mroot == WORKSPACE_ROOT / "models":
             for sub in ("Stable-diffusion", "VAE", "Lora", "SwinIR", "ESRGAN", "RealESRGAN"):
-                (mroot / sub).mkdir(parents=True, exist_ok=True)
+                (mroot / sub).mkdir(mode=0o755, parents=True, exist_ok=True)
         eroot = Path(self.embeddings_dir)
         if eroot == WORKSPACE_ROOT / "embeddings":
-            eroot.mkdir(parents=True, exist_ok=True)
+            eroot.mkdir(mode=0o755, parents=True, exist_ok=True)
         try:
-            Path(self.outputs_dir).mkdir(parents=True, exist_ok=True)
+            Path(self.outputs_dir).mkdir(mode=0o755, parents=True, exist_ok=True)
         except OSError:
             pass
 
@@ -105,11 +131,27 @@ class EngineOptions:
         return {k: v for k, v in asdict(self).items() if not k.startswith("_")}
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        transient_keys = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir", "show_tqdm"}
+        transient_keys = {
+            "models_dir",
+            "embeddings_dir",
+            "legacy_models_dir",
+            "legacy_embeddings_dir",
+            "outputs_dir",
+            "legacy_outputs_dir",
+            "show_tqdm",
+        }
         return {k: v for k, v in self.to_dict().items() if k not in transient_keys}
 
     def update_from_dict(self, data: dict[str, Any]) -> None:
-        transient_keys = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir", "show_tqdm"}
+        transient_keys = {
+            "models_dir",
+            "embeddings_dir",
+            "legacy_models_dir",
+            "legacy_embeddings_dir",
+            "outputs_dir",
+            "legacy_outputs_dir",
+            "show_tqdm",
+        }
         for k, v in data.items():
             if k.startswith("_") or k in transient_keys:
                 continue

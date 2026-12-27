@@ -294,7 +294,7 @@ def save_image_fast_with_pnginfo(
     img_format: str = "png",
 ) -> Path:
     """Fast multi-level PNG writer (compress_level=1 cuts 250ms single-core zlib down to ~25ms!)."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     fmt = img_format.lower()
     if fmt == "png":
         pnginfo = PngImagePlugin.PngInfo()

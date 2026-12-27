@@ -304,7 +304,7 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         from sdwebui_ng.models import compute_autov2_hash, discover_sdxl_checkpoints
 
         res = []
-        for p in discover_sdxl_checkpoints(pm.opts.models_dir):
+        for p in discover_sdxl_checkpoints(pm.opts.model_search_dirs()):
             sh, fh = compute_autov2_hash(p)
             res.append(
                 {
@@ -325,18 +325,18 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     def api_sd_vae() -> list[dict[str, str]]:
         from sdwebui_ng.models import discover_vaes
 
-        return [{"model_name": p.name, "filename": str(p)} for p in discover_vaes(_pipe().opts.models_dir)]
+        return [{"model_name": p.name, "filename": str(p)} for p in discover_vaes(_pipe().opts.model_search_dirs())]
 
     @router.get("/loras")
     def api_loras() -> list[dict[str, str]]:
         pm = _pipe()
-        pm.lora_manager.refresh()
+        pm.refresh_lora_dirs()
         return [{"name": k, "alias": k, "path": str(v)} for k, v in pm.lora_manager.available_loras.items()]
 
     @router.post("/refresh-loras")
     def api_refresh_loras() -> dict[str, Any]:
         pm = _pipe()
-        pm.lora_manager.refresh()
+        pm.refresh_lora_dirs()
         return {"count": len(pm.lora_manager.available_loras)}
 
     @router.get("/samplers")
@@ -349,7 +349,7 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
 
     @router.get("/upscalers")
     def api_upscalers() -> list[dict[str, str]]:
-        return [{"name": u, "model_name": u} for u in list_available_upscalers(_pipe().opts.models_dir)]
+        return [{"name": u, "model_name": u} for u in list_available_upscalers(_pipe().opts.model_search_dirs())]
 
     @router.get("/options")
     def api_get_options() -> dict[str, Any]:

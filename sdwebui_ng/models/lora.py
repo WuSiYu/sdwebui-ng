@@ -7,6 +7,7 @@ and captured `CUDAGraph` instances remain 100% valid across LoRA hot-swaps!
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -18,9 +19,14 @@ import torch.nn as nn
 
 
 class LoRAManager:
-    def __init__(self, lora_dir: str | Path, embeddings_dir: str | Path) -> None:
-        self.lora_dir = Path(lora_dir)
-        self.embeddings_dir = Path(embeddings_dir)
+    def __init__(
+        self,
+        lora_dir: str | Path | Sequence[str | Path],
+        embeddings_dir: str | Path | Sequence[str | Path],
+    ) -> None:
+        self.lora_dirs: list[Path] = []
+        self.embeddings_dirs: list[Path] = []
+        self.set_search_dirs(lora_dir, embeddings_dir)
         self.available_loras: dict[str, Path] = {}
         self.lora_hashes: dict[str, str] = {}
         self.active_signature: tuple[tuple[str, float], ...] = ()
@@ -30,12 +36,43 @@ class LoRAManager:
         self._param_lookup: dict[str, torch.Tensor] = {}
         self.refresh()
 
-    def refresh(self) -> None:
+    @staticmethod
+    def _norm_dirs(dirs: str | Path | Sequence[str | Path]) -> list[Path]:
+        if isinstance(dirs, (str, Path)):
+            return [Path(dirs)]
+        out: list[Path] = []
+        for item in dirs:
+            p = Path(item)
+            if p not in out:
+                out.append(p)
+        return out
+
+    def set_search_dirs(
+        self,
+        lora_dir: str | Path | Sequence[str | Path],
+        embeddings_dir: str | Path | Sequence[str | Path] | None = None,
+    ) -> None:
+        self.lora_dirs = self._norm_dirs(lora_dir)
+        self.lora_dir = self.lora_dirs[0] if self.lora_dirs else Path("models/Lora")
+        if embeddings_dir is not None:
+            self.embeddings_dirs = self._norm_dirs(embeddings_dir)
+            self.embeddings_dir = self.embeddings_dirs[0] if self.embeddings_dirs else Path("embeddings")
+
+    def refresh(
+        self,
+        lora_dir: str | Path | Sequence[str | Path] | None = None,
+        embeddings_dir: str | Path | Sequence[str | Path] | None = None,
+    ) -> None:
+        if lora_dir is not None:
+            self.set_search_dirs(lora_dir, embeddings_dir)
         self.available_loras.clear()
-        if self.lora_dir.exists():
+        for ldir in self.lora_dirs:
+            if not ldir.exists():
+                continue
             for ext in ("*.safetensors", "*.pt", "*.ckpt"):
-                for p in sorted(self.lora_dir.rglob(ext)):
-                    self.available_loras[p.stem] = p
+                for p in sorted(ldir.rglob(ext)):
+                    if p.is_file() and p.stem not in self.available_loras:
+                        self.available_loras[p.stem] = p
 
     def get_lora_shorthash(self, name: str) -> str:
         if name in self.lora_hashes:

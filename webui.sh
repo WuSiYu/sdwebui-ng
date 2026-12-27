@@ -4,6 +4,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
+# Guard against inherited umask 0000 (containers / WSL2 / non-login services) creating 0777 dirs & 0666 files
+if [ "$(umask)" = "0000" ]; then
+    umask 0022
+fi
+
 # On WSL2, ensure host-bridged /usr/lib/wsl/lib/libcuda.so.1 takes precedence over any Linux stub libraries
 if [ -e "/dev/dxg" ] && [ -d "/usr/lib/wsl/lib" ]; then
     case ":${LD_LIBRARY_PATH:-}:" in

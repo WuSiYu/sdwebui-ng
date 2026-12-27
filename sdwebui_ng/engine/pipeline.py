@@ -179,7 +179,7 @@ class SDXLPipelineManager:
             ("eps", False): self.schedule,
         }
         self.previewer = FastLatentPreviewer(self.device)
-        self.lora_manager = LoRAManager(Path(self.opts.models_dir) / "Lora", self.opts.embeddings_dir)
+        self.lora_manager = LoRAManager(self.opts.lora_search_dirs(), self.opts.embedding_search_dirs())
 
         self._copy_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         self._io_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sdwebui-io")
@@ -206,17 +206,20 @@ class SDXLPipelineManager:
         self.state.interrupted = True
         return "interrupted"
 
+    def refresh_lora_dirs(self) -> None:
+        self.lora_manager.refresh(self.opts.lora_search_dirs(), self.opts.embedding_search_dirs())
+
     def list_checkpoints(self) -> list[str]:
-        return [p.name for p in discover_sdxl_checkpoints(self.opts.models_dir)]
+        return [p.name for p in discover_sdxl_checkpoints(self.opts.model_search_dirs())]
 
     def list_vaes(self) -> list[str]:
-        return ["Automatic", "None"] + [p.name for p in discover_vaes(self.opts.models_dir)]
+        return ["Automatic", "None"] + [p.name for p in discover_vaes(self.opts.model_search_dirs())]
 
     def _resolve_external_vae(self) -> Path | None:
         choice = self.opts.sd_vae
         if choice in ("None", ""):
             return None
-        vaes = discover_vaes(self.opts.models_dir)
+        vaes = discover_vaes(self.opts.model_search_dirs())
         if choice == "Automatic":
             # Note: in user's legacy config.json `"sd_vae": "None"` (uses checkpoint built-in VAE);
             # if "Automatic", only pick a sidecar `<model>.vae.safetensors` if present, else built-in!
@@ -311,7 +314,7 @@ class SDXLPipelineManager:
 
     def ensure_loaded(self, checkpoint_name: str | None = None) -> LoadedSDXLBundle:
         want = checkpoint_name if checkpoint_name is not None else self.opts.sd_model_checkpoint
-        ckpt_path = resolve_checkpoint_path(want, self.opts.models_dir)
+        ckpt_path = resolve_checkpoint_path(want, self.opts.model_search_dirs())
         want_bf16 = self.opts.vae_precision != "fp32" and self.hw.supports_bf16
         vae_dtype = torch.bfloat16 if want_bf16 else torch.float32
         ext_vae = self._resolve_external_vae()
@@ -348,7 +351,7 @@ class SDXLPipelineManager:
         self.bundle = bundle
         self.opts.sd_model_checkpoint = ckpt_path.name
         self.runner = CUDAGraphUNetRunner(bundle.unet, max_cached_graphs=max(1, self.hw.max_cached_graphs))
-        self.lora_manager.refresh()
+        self.refresh_lora_dirs()
         self.lora_manager.bind_models(bundle.unet, bundle.conditioner.clip_l, bundle.conditioner.clip_g)
         return bundle
 
@@ -779,7 +782,7 @@ class SDXLPipelineManager:
                                     up_h_lat * 8,
                                     resize_mode=0,
                                     upscaler_name=p.hr_upscaler,
-                                    models_dir=self.opts.models_dir,
+                                    models_dir=self.opts.model_search_dirs(),
                                 )
                                 t_up = torch.from_numpy(np.array(im_up)).to(device=self.device, dtype=torch.float32)
                                 t_up = t_up.permute(2, 0, 1).div_(127.5).sub_(1.0)
@@ -1135,7 +1138,7 @@ class SDXLPipelineManager:
                             h_px,
                             resize_mode=p.resize_mode,
                             upscaler_name="Lanczos",
-                            models_dir=self.opts.models_dir,
+                            models_dir=self.opts.model_search_dirs(),
                         )
                         clean_work_rgb = (
                             work_src_rgb
@@ -1146,7 +1149,7 @@ class SDXLPipelineManager:
                                 h_px,
                                 resize_mode=p.resize_mode,
                                 upscaler_name="Lanczos",
-                                models_dir=self.opts.models_dir,
+                                models_dir=self.opts.model_search_dirs(),
                             )
                         )
                         work_mask_pil = full_blurred_mask.resize((w_px, h_px), resample=Image.Resampling.BILINEAR)
@@ -1157,7 +1160,7 @@ class SDXLPipelineManager:
                         h_px,
                         resize_mode=p.resize_mode,
                         upscaler_name="Lanczos",
-                        models_dir=self.opts.models_dir,
+                        models_dir=self.opts.model_search_dirs(),
                     )
 
                 # Apply A1111 `fill` (0) pre-VAE hole fill when requested
@@ -1541,9 +1544,10 @@ class SDXLPipelineManager:
     ) -> tuple[Image.Image, Path | None]:
         target_w = max(8, int(round(image.width * scale_by)))
         target_h = max(8, int(round(image.height * scale_by)))
-        out = resize_pil_a1111(image, target_w, target_h, resize_mode=0, upscaler_name=upscaler_1, models_dir=self.opts.models_dir)
+        model_dirs = self.opts.model_search_dirs()
+        out = resize_pil_a1111(image, target_w, target_h, resize_mode=0, upscaler_name=upscaler_1, models_dir=model_dirs)
         if upscaler_2 and upscaler_2 != "None" and upscaler_2_visibility > 0.0:
-            out2 = resize_pil_a1111(image, target_w, target_h, resize_mode=0, upscaler_name=upscaler_2, models_dir=self.opts.models_dir)
+            out2 = resize_pil_a1111(image, target_w, target_h, resize_mode=0, upscaler_name=upscaler_2, models_dir=model_dirs)
             out = Image.blend(out, out2, alpha=min(1.0, max(0.0, float(upscaler_2_visibility))))
 
         info = image.info.get("parameters", "")

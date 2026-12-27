@@ -8,6 +8,7 @@ Features:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -47,7 +48,7 @@ def compute_autov2_hash(filepath: Path) -> tuple[str, str]:
             h.update(buf)
     full_h = h.hexdigest()
     cache[cache_key] = full_h
-    _HASH_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _HASH_CACHE_FILE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     _HASH_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
     return full_h[:10], full_h
 
@@ -113,49 +114,108 @@ def detect_checkpoint_prediction_type(
     return "eps"
 
 
-def discover_sdxl_checkpoints(models_dir: str | Path) -> list[Path]:
-    sd_dir = Path(models_dir) / "Stable-diffusion"
-    if not sd_dir.is_dir():
-        return []
-    large: list[Path] = []
-    all_files: list[Path] = []
-    for p in sorted(sd_dir.rglob("*.safetensors")):
-        # Prefer >=5GB full SDXL checkpoints when sharing a mixed SD1.5+SDXL folder; fall back to any .safetensors if pruned/FP8
-        try:
-            if not p.is_file():
-                continue
-            all_files.append(p)
-            if p.stat().st_size >= 5_000_000_000:
-                large.append(p)
-        except OSError:
+def _normalize_model_roots(models_dir: str | Path | Sequence[str | Path]) -> list[Path]:
+    if isinstance(models_dir, (str, Path)):
+        return [Path(models_dir)]
+    out: list[Path] = []
+    for item in models_dir:
+        p = Path(item)
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _classify_safetensors_checkpoint(path: Path) -> str:
+    """
+    Fast (<0.1ms) header-only inspection distinguishing SDXL checkpoints (including 3.3GB FP8/pruned SDXL!)
+    from legacy SD1.5 / SD2.x / standalone VAE `.safetensors` files, with synthetic-stub fallback for unit tests.
+    Returns `'sdxl'` | `'non_sdxl'` | `'unknown'`.
+    """
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+    except Exception:
+        return "unknown"
+    if not keys:
+        return "unknown"
+    if "model.diffusion_model.label_emb.0.0.weight" in keys or any(
+        k.startswith("conditioner.embedders.1.") for k in keys
+    ):
+        return "sdxl"
+    if any(
+        k.startswith(("cond_stage_model.", "model.diffusion_model.", "first_stage_model.", "lora_unet_", "encoder.", "decoder."))
+        for k in keys
+    ):
+        return "non_sdxl"
+    return "unknown"
+
+
+def discover_sdxl_checkpoints(models_dir: str | Path | Sequence[str | Path]) -> list[Path]:
+    roots = _normalize_model_roots(models_dir)
+    confirmed: list[Path] = []
+    unknown_large: list[Path] = []
+    unknown_all: list[Path] = []
+    seen_names: set[str] = set()
+
+    for root in roots:
+        sd_dir = root / "Stable-diffusion"
+        if not sd_dir.is_dir():
             continue
-    return large if large else all_files
+        for p in sorted(sd_dir.rglob("*.safetensors")):
+            try:
+                if not p.is_file() or p.name in seen_names:
+                    continue
+                kind = _classify_safetensors_checkpoint(p)
+                if kind == "non_sdxl":
+                    continue
+                seen_names.add(p.name)
+                if kind == "sdxl":
+                    confirmed.append(p)
+                else:
+                    unknown_all.append(p)
+                    if p.stat().st_size >= 5_000_000_000:
+                        unknown_large.append(p)
+            except OSError:
+                continue
+
+    if confirmed:
+        return confirmed + unknown_large
+    return unknown_large if unknown_large else unknown_all
 
 
-def discover_vaes(models_dir: str | Path) -> list[Path]:
-    vae_dir = Path(models_dir) / "VAE"
-    if not vae_dir.is_dir():
-        return []
+def discover_vaes(models_dir: str | Path | Sequence[str | Path]) -> list[Path]:
+    roots = _normalize_model_roots(models_dir)
     res: list[Path] = []
-    for ext in ("*.safetensors", "*.pt", "*.ckpt"):
-        res.extend(p for p in sorted(vae_dir.rglob(ext)) if p.is_file())
+    seen_names: set[str] = set()
+    for root in roots:
+        vae_dir = root / "VAE"
+        if not vae_dir.is_dir():
+            continue
+        for ext in ("*.safetensors", "*.pt", "*.ckpt"):
+            for p in sorted(vae_dir.rglob(ext)):
+                if p.is_file() and p.name not in seen_names:
+                    seen_names.add(p.name)
+                    res.append(p)
     return res
 
 
-def resolve_checkpoint_path(name_or_title: str, models_dir: str | Path) -> Path:
+def resolve_checkpoint_path(name_or_title: str, models_dir: str | Path | Sequence[str | Path]) -> Path:
     clean = (name_or_title or "").split("[")[0].strip()
-    candidates = discover_sdxl_checkpoints(models_dir)
+    roots = _normalize_model_roots(models_dir)
+    candidates = discover_sdxl_checkpoints(roots)
     if clean:
         for p in candidates:
             if p.name == clean or p.stem == clean:
                 return p
-        # Fallback exact file path (must be a file, never the parent directory when clean == ""!)
-        direct = Path(models_dir) / "Stable-diffusion" / clean
-        if direct.is_file():
-            return direct
+        # Fallback exact file path across all model roots (must be a file, never the parent directory when clean == ""!)
+        for root in roots:
+            direct = root / "Stable-diffusion" / clean
+            if direct.is_file():
+                return direct
     if candidates:
         return candidates[0]
-    raise FileNotFoundError(f"No SDXL .safetensors checkpoint found in {Path(models_dir) / 'Stable-diffusion'}")
+    searched = ", ".join(str(r / "Stable-diffusion") for r in roots)
+    raise FileNotFoundError(f"No SDXL .safetensors checkpoint found in {searched}")
 
 
 @torch.inference_mode()

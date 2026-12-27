@@ -214,7 +214,7 @@ class GalleryActionRequest(BaseModel):
 
 def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     router = APIRouter(prefix="/api/studio", tags=["Antigravity Studio UI"])
-    THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    THUMB_CACHE_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
     _browser_holder: dict[str, ImageBrowserIndex] = {}
 
     def _pipe() -> SDXLPipelineManager:
@@ -328,8 +328,8 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     def studio_bootstrap() -> dict[str, Any]:
         pm = _pipe()
         opts = pm.opts
-        pm.lora_manager.refresh()
-        upscalers = list_available_upscalers(opts.models_dir)
+        pm.refresh_lora_dirs()
+        upscalers = list_available_upscalers(opts.model_search_dirs())
         checkpoints, _ = _resolve_valid_checkpoints(pm)
         vaes = pm.list_vaes()
         has_legacy = Path(opts.legacy_outputs_dir).is_dir()
@@ -450,7 +450,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     @router.post("/refresh")
     def studio_refresh() -> dict[str, Any]:
         pm = _pipe()
-        pm.lora_manager.refresh()
+        pm.refresh_lora_dirs()
         ckpts, _ = _resolve_valid_checkpoints(pm)
         return {
             "checkpoints": ckpts,

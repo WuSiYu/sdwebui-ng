@@ -5,6 +5,7 @@ DAT, HAT, and ScuNET via `spandrel` + RTX 5090 2D Cosine-Feathered Tiled Executi
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import threading
@@ -123,10 +124,21 @@ def upscale_latent(
     return F.interpolate(samples, size=(target_h_lat, target_w_lat), mode=mode, antialias=antialias)
 
 
-def discover_upscaler_files(models_dir: str | Path) -> dict[str, Path]:
+def _norm_upscaler_roots(models_dir: str | Path | Sequence[str | Path]) -> list[Path]:
+    if isinstance(models_dir, (str, Path)):
+        return [Path(models_dir)]
+    out: list[Path] = []
+    for item in models_dir:
+        p = Path(item)
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def discover_upscaler_files(models_dir: str | Path | Sequence[str | Path]) -> dict[str, Path]:
     """Discovers all neural upscaler weights across SwinIR / ESRGAN / RealESRGAN / DAT / ScuNET."""
-    roots = [Path(models_dir)]
-    if _FALLBACK_UPSCALER_CACHE.is_dir():
+    roots = _norm_upscaler_roots(models_dir)
+    if _FALLBACK_UPSCALER_CACHE.is_dir() and _FALLBACK_UPSCALER_CACHE not in roots:
         roots.append(_FALLBACK_UPSCALER_CACHE)
     found: dict[str, Path] = {}
     for mdir in roots:
@@ -152,7 +164,7 @@ def discover_upscaler_files(models_dir: str | Path) -> dict[str, Path]:
     return ordered
 
 
-def list_available_upscalers(models_dir: str | Path) -> list[str]:
+def list_available_upscalers(models_dir: str | Path | Sequence[str | Path]) -> list[str]:
     """Returns full list of Latent + Built-in Auto-Download Neural + Custom Local + Classical upscalers."""
     discovered = list(discover_upscaler_files(models_dir).keys())
     names: list[str] = list(LATENT_UPSCALE_MODES.keys())
@@ -171,7 +183,7 @@ def list_available_upscalers(models_dir: str | Path) -> list[str]:
     return names
 
 
-def resolve_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
+def resolve_upscaler_path(upscaler_name: str, models_dir: str | Path | Sequence[str | Path]) -> Path | None:
     discovered = discover_upscaler_files(models_dir)
     if upscaler_name in discovered:
         return discovered[upscaler_name]
@@ -188,7 +200,9 @@ def resolve_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
             [f"{upscaler_name}.pth", f"{upscaler_name}.pt", f"{upscaler_name}.safetensors"],
         ),
     )
-    roots = [models_dir, _FALLBACK_UPSCALER_CACHE]
+    roots = _norm_upscaler_roots(models_dir)
+    if _FALLBACK_UPSCALER_CACHE not in roots:
+        roots.append(_FALLBACK_UPSCALER_CACHE)
     for root in roots:
         for sub in MODEL_SUBDIRS:
             for fn in candidates:
@@ -198,8 +212,8 @@ def resolve_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
     return None
 
 
-def ensure_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
-    """Resolves a local upscaler file, or downloads built-in weights atomically on first use."""
+def ensure_upscaler_path(upscaler_name: str, models_dir: str | Path | Sequence[str | Path]) -> Path | None:
+    """Resolves a local upscaler file across all search dirs, or downloads built-in weights into primary dir."""
     existing = resolve_upscaler_path(upscaler_name, models_dir)
     if existing is not None:
         return existing
@@ -220,15 +234,16 @@ def ensure_upscaler_path(upscaler_name: str, models_dir: Path) -> Path | None:
         url = str(spec["url"])
         min_bytes = int(spec.get("min_bytes", 1_000_000))
 
-        target_dir = models_dir / subdir
+        primary_dir = _norm_upscaler_roots(models_dir)[0]
+        target_dir = primary_dir / subdir
         try:
-            target_dir.mkdir(parents=True, exist_ok=True)
+            target_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
             probe = target_dir / f".{filename}.write_test.{os.getpid()}"
             probe.write_bytes(b"")
             probe.unlink()
         except OSError:
             target_dir = _FALLBACK_UPSCALER_CACHE / subdir
-            target_dir.mkdir(parents=True, exist_ok=True)
+            target_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
 
         dst_path = target_dir / filename
         part_path = target_dir / f".{filename}.part.{os.getpid()}"
@@ -324,7 +339,7 @@ def _load_spandrel_descriptor(weight_path: Path, device: torch.device) -> spandr
 def upscale_pil_neural(
     im: Image.Image,
     upscaler_name: str,
-    models_dir: Path,
+    models_dir: str | Path | Sequence[str | Path],
     tile_size: int | None = None,
     tile_overlap: int = 32,
 ) -> Image.Image | None:
@@ -452,7 +467,7 @@ def resize_pil_a1111(
     target_h: int,
     resize_mode: int = 0,
     upscaler_name: str = DEFAULT_PIXEL_UPSCALER,
-    models_dir: str | Path | None = None,
+    models_dir: str | Path | Sequence[str | Path] | None = None,
 ) -> Image.Image:
     """
     Exact A1111 images.resize_image Modes:
@@ -470,7 +485,7 @@ def resize_pil_a1111(
         if upscaler_name == "Bicubic":
             return im.resize((w, h), resample=Image.Resampling.BICUBIC)
         if upscaler_name not in ("Lanczos", "None", "") and models_dir is not None:
-            sr_im = upscale_pil_neural(im, upscaler_name, Path(models_dir))
+            sr_im = upscale_pil_neural(im, upscaler_name, models_dir)
             if sr_im is not None:
                 if sr_im.width == w and sr_im.height == h:
                     return sr_im

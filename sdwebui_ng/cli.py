@@ -94,10 +94,11 @@ def main() -> None:
     args = build_arg_parser().parse_args()
     if args.a1111_dir:
         a1111_root = Path(args.a1111_dir).expanduser().resolve()
+        GLOBAL_OPTS._explicit_a1111_dir = True
         if (a1111_root / "models").is_dir():
-            GLOBAL_OPTS.models_dir = str(a1111_root / "models")
+            GLOBAL_OPTS.legacy_models_dir = str(a1111_root / "models")
         if (a1111_root / "embeddings").is_dir():
-            GLOBAL_OPTS.embeddings_dir = str(a1111_root / "embeddings")
+            GLOBAL_OPTS.legacy_embeddings_dir = str(a1111_root / "embeddings")
         if (a1111_root / "outputs").is_dir():
             GLOBAL_OPTS.legacy_outputs_dir = str(a1111_root / "outputs")
     if args.models_dir:

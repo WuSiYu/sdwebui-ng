@@ -173,7 +173,7 @@ class ImageBrowserIndex:
         if not src.exists():
             return "Source image does not exist."
         fav_dir = Path(self.opts.outputs_dir) / "favorites"
-        fav_dir.mkdir(parents=True, exist_ok=True)
+        fav_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         dst = fav_dir / src.name
         shutil.copy2(src, dst)
         return f"Saved to Favorites: {dst.name}"
