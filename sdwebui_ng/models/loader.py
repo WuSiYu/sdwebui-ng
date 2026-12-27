@@ -202,8 +202,10 @@ def load_sdxl_checkpoint_fast(
         raise RuntimeError(f"Missing SDXL VAE keys: {miss_v[:5]} (unexpected: {unexp_v[:5]})")
 
     # 4. Finalize NHWC layout & fuse Self-Attn W_qkv / Cross-Attn W_kv / VAE QKV!
-    clip_l.eval()
-    clip_g.eval()
+    clip_l.eval().requires_grad_(False)
+    clip_g.eval().requires_grad_(False)
+    unet.requires_grad_(False)
+    vae.requires_grad_(False)
     unet.finalize_for_inference(dtype=unet_dtype)
     vae.finalize_for_inference(dtype=vae_dtype)
     conditioner = SDXLDualConditioner(clip_l, clip_g)

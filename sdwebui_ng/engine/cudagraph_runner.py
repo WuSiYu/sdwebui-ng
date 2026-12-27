@@ -36,6 +36,7 @@ class _CapturedGraphSlot:
 
 
 class CUDAGraphUNetRunner:
+    @torch.inference_mode()
     def __init__(self, unet: SDXLUNetModel, max_cached_graphs: int = 10) -> None:
         self.unet = unet
         self.max_cached_graphs = max_cached_graphs
@@ -288,6 +289,7 @@ class PreparedTrajectoryDenoiser:
     - Dispatches each step to either Shared-Pool CUDAGraph (`Exact-Fast` / `Late-CFG` / `DeepCache`) or Eager!
     """
 
+    @torch.inference_mode()
     def __init__(
         self,
         runner: CUDAGraphUNetRunner,
@@ -471,6 +473,7 @@ class PreparedTrajectoryDenoiser:
             "kvs_cond": kvs_cond,
         }
 
+    @torch.inference_mode()
     def __call__(
         self,
         x_lat: torch.Tensor,
@@ -554,7 +557,10 @@ class PreparedTrajectoryDenoiser:
             )
         except (torch.OutOfMemoryError, RuntimeError):
             # Graceful fallback to eager fused-Triton execution when high-res capture exceeds VRAM or WDDM limits
+            import gc
+
             self.runner.clear_graphs()
+            gc.collect()
             torch.cuda.empty_cache()
             self.use_cudagraph = False
             out_buf = torch.empty_like(x_lat)

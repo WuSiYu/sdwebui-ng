@@ -77,8 +77,11 @@ class GPUHardwareProfile:
     # Memory & SM Occupancy Adaptations
     offload_clip_to_cpu: bool
     allow_cudagraph: bool
+    allow_vae_cudagraph: bool
+    max_cudagraph_px: int
     max_cached_graphs: int
     tiled_vae_threshold_px: int
+    vae_tile_latent: int
     upscale_tile_size: int
     sage_compact_tiles: bool
 
@@ -125,8 +128,11 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
             supports_l2_persistence=False,
             offload_clip_to_cpu=False,
             allow_cudagraph=False,
+            allow_vae_cudagraph=False,
+            max_cudagraph_px=0,
             max_cached_graphs=0,
             tiled_vae_threshold_px=1024 * 1024,
+            vae_tile_latent=64,
             upscale_tile_size=256,
             sage_compact_tiles=True,
         )
@@ -156,21 +162,39 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
     # - < 10.8GB (3070 8G / 3080 10G / 4060 8G / 2070 8G): Auto CLIP CPU offload (saves 1.3GB VRAM), eager fused ops
     offload_clip = vram_gb < 10.8
     allow_cg = vram_gb >= 10.8
-    if vram_gb >= 22.0:
+    allow_vae_cg = vram_gb >= 22.0
+    if vram_gb >= 28.0:
         max_graphs = 10
+        max_cg_px = 2560 * 2560
         tile_vae_px = 2048 * 2048
+        vae_tile_lat = 128
+        sr_tile = 384
+    elif vram_gb >= 22.0:
+        max_graphs = 8
+        max_cg_px = 1600 * 2400
+        tile_vae_px = 1600 * 2400
+        vae_tile_lat = 128
         sr_tile = 384
     elif vram_gb >= 14.5:
-        max_graphs = 4
-        tile_vae_px = 1536 * 1536
+        # 16GB GPUs (RTX A4000 / 4080 / 4060Ti 16G, especially under WSL2 WDDM where >16GB pages to system RAM!):
+        # Keep CUDAGraph for base resolutions (<=1280x1536), run Hires Pass-2 via eager fused Triton (0 extra pool lock),
+        # skip 3.9GB VAE CUDAGraph, and use 512px (64-latent) Tiled VAE above 1024x1536 (~420MB peak)!
+        max_graphs = 3
+        max_cg_px = 1280 * 1536
+        tile_vae_px = 1024 * 1536
+        vae_tile_lat = 64
         sr_tile = 256
     elif vram_gb >= 10.8:
         max_graphs = 2
-        tile_vae_px = 1280 * 1536
+        max_cg_px = 1024 * 1536
+        tile_vae_px = 1024 * 1280
+        vae_tile_lat = 64
         sr_tile = 256
     else:
         max_graphs = 0
-        tile_vae_px = 1024 * 1280
+        max_cg_px = 0
+        tile_vae_px = 1024 * 1024
+        vae_tile_lat = 64
         sr_tile = 256
 
     return GPUHardwareProfile(
@@ -193,8 +217,11 @@ def detect_hardware_profile(device_id: int = 0) -> GPUHardwareProfile:
         supports_l2_persistence=supports_l2_persistence,
         offload_clip_to_cpu=offload_clip,
         allow_cudagraph=allow_cg,
+        allow_vae_cudagraph=allow_vae_cg,
+        max_cudagraph_px=max_cg_px,
         max_cached_graphs=max_graphs,
         tiled_vae_threshold_px=tile_vae_px,
+        vae_tile_latent=vae_tile_lat,
         upscale_tile_size=sr_tile,
         sage_compact_tiles=(0 < sm_count < 80),
     )

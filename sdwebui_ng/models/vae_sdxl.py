@@ -252,16 +252,18 @@ class SDXLAutoencoderKL(nn.Module):
         use_cudagraph: bool = True,
         enable_tiling: bool = True,
         tile_threshold_pixels: int = 2048 * 2048,
+        tile_latent: int = 128,
         shared_graph_pool=None,
     ) -> torch.Tensor:
         vae_dtype = self.decoder.conv_in.weight.dtype
         z = latents.to(dtype=vae_dtype).contiguous(memory_format=torch.channels_last)
         b, _, h_lat, w_lat = z.shape
         out_pixels = (h_lat * 8) * (w_lat * 8)
+        ov_lat = 16 if tile_latent <= 64 else 24
 
         eff_threshold = (tile_threshold_pixels // 2) if vae_dtype == torch.float32 else tile_threshold_pixels
         if enable_tiling and out_pixels > eff_threshold:
-            return self.decode_tiled(z, use_triton=use_triton)
+            return self.decode_tiled(z, tile_latent=tile_latent, overlap_latent=ov_lat, use_triton=use_triton)
 
         try:
             if use_cudagraph and z.is_cuda and b == 1 and out_pixels <= 1600 * 2400:
@@ -292,7 +294,7 @@ class SDXLAutoencoderKL(nn.Module):
         except torch.OutOfMemoryError:
             self._decode_graphs.clear()
             torch.cuda.empty_cache()
-            return self.decode_tiled(z, use_triton=use_triton)
+            return self.decode_tiled(z, tile_latent=min(tile_latent, 64), overlap_latent=16, use_triton=use_triton)
         except RuntimeError:
             self._decode_graphs.clear()
             return self._raw_decode(z, use_triton=use_triton)
@@ -353,13 +355,16 @@ class SDXLAutoencoderKL(nn.Module):
         use_triton: bool = True,
         enable_tiling: bool = True,
         tile_threshold_pixels: int = 2048 * 2048,
+        tile_latent: int = 128,
     ) -> torch.Tensor:
         """Encodes [-1, 1] RGB tensor [B, 3, H, W] -> scaled SDXL latent (posterior mean, matching A1111)."""
         vae_dtype = self.encoder.conv_in.weight.dtype
         x = images.to(dtype=vae_dtype).contiguous(memory_format=torch.channels_last)
         _, _, h, w = x.shape
         if enable_tiling and (h * w) > tile_threshold_pixels:
-            return self.encode_tiled(x, use_triton=use_triton)
+            t_px = tile_latent * 8
+            ov_px = 128 if tile_latent <= 64 else 192
+            return self.encode_tiled(x, tile_px=t_px, overlap_px=ov_px, use_triton=use_triton)
         moments = self.quant_conv(self.encoder(x, use_triton=use_triton))
         mean, _ = torch.chunk(moments, 2, dim=1)
         return (mean * SDXL_VAE_SCALE_FACTOR).to(dtype=torch.float16)

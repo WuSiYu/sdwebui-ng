@@ -214,11 +214,14 @@ class SDXLPipelineManager:
     def _eff_triton(self) -> bool:
         return bool(self.opts.use_triton_kernels and self.hw.supports_triton_ops)
 
-    def _eff_cudagraph(self) -> bool:
-        return bool(self.opts.use_cudagraph and self.hw.allow_cudagraph)
+    def _eff_cudagraph(self, b_img: int = 1, h_lat: int = 128, w_lat: int = 128) -> bool:
+        if not (self.opts.use_cudagraph and self.hw.allow_cudagraph):
+            return False
+        total_px = int(b_img) * (int(h_lat) * 8) * (int(w_lat) * 8)
+        return total_px <= int(self.hw.max_cudagraph_px)
 
     def _eff_vae_cudagraph(self) -> bool:
-        return bool(self.opts.use_vae_cudagraph and self.opts.use_cudagraph and self.hw.allow_cudagraph)
+        return bool(self.opts.use_vae_cudagraph and self.opts.use_cudagraph and self.hw.allow_vae_cudagraph)
 
     def _eff_l2(self) -> bool:
         return bool(self.opts.use_l2_persistence and self.hw.supports_l2_persistence)
@@ -233,6 +236,14 @@ class SDXLPipelineManager:
 
     def _eff_tile_px(self) -> int:
         return min(int(self.opts.tiled_vae_Threshold_px), int(self.hw.tiled_vae_threshold_px))
+
+    def _eff_vae_tile_lat(self) -> int:
+        return int(self.hw.vae_tile_latent)
+
+    def _defrag_vram_if_constrained(self) -> None:
+        """Releases unused cached blocks before large Hires/VAE transitions on <=20GB or non-expandable WSL2 GPUs."""
+        if self.device.type == "cuda" and (self.hw.is_wsl or self.hw.vram_total_gb < 22.0):
+            torch.cuda.empty_cache()
 
     def _prepare_conditioner_on_gpu(self) -> None:
         if self.bundle is None or self.device.type != "cuda":
@@ -350,12 +361,14 @@ class SDXLPipelineManager:
         4. Dispatches multi-threaded fast PNG + Infotext save to background CPU pool!
         """
         assert self.bundle is not None and self.runner is not None
+        self._defrag_vram_if_constrained()
         decoded = self.bundle.vae.decode(
             latents,
             use_triton=self._eff_triton(),
             use_cudagraph=self._eff_vae_cudagraph(),
             enable_tiling=self.opts.enable_tiled_vae,
             tile_threshold_pixels=self._eff_tile_px(),
+            tile_latent=self._eff_vae_tile_lat(),
             shared_graph_pool=self.runner.graph_pool,
         )
 
@@ -363,6 +376,7 @@ class SDXLPipelineManager:
             u8_gpu = fused_vae_to_uint8_rgb(decoded)
         else:
             u8_gpu = ((decoded.permute(0, 2, 3, 1).float() * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).to(torch.uint8).contiguous()
+        del decoded
 
         if self._copy_stream is not None and decoded.is_cuda:
             main_stream = torch.cuda.current_stream(self.device)
@@ -445,6 +459,7 @@ class SDXLPipelineManager:
         trunc_y = (up_y - p.hr_resize_y) // 8
         return up_x, up_y, trunc_x, trunc_y
 
+    @torch.inference_mode()
     def txt2img(self, p: Txt2ImgParams) -> GenerationResult:
         with self.lock:
             t_start = time.perf_counter()
@@ -613,7 +628,7 @@ class SDXLPipelineManager:
                         w_lat=w_lat,
                         cfg_scale=p.cfg_scale,
                         pad_cond_uncond=self.opts.pad_cond_uncond,
-                        use_cudagraph=self._eff_cudagraph(),
+                        use_cudagraph=self._eff_cudagraph(b_size, h_lat, w_lat),
                         use_triton=self._eff_triton(),
                         use_l2_persistence=self._eff_l2(),
                         attn_backend=self._eff_attn_backend(),
@@ -678,9 +693,11 @@ class SDXLPipelineManager:
                                 use_cudagraph=self._eff_vae_cudagraph(),
                                 enable_tiling=self.opts.enable_tiled_vae,
                                 tile_threshold_pixels=self._eff_tile_px(),
+                                tile_latent=self._eff_vae_tile_lat(),
                                 shared_graph_pool=self.runner.graph_pool,
                             )
                             u8_p1 = fused_vae_to_uint8_rgb(dec_pass1).cpu().numpy()
+                            del dec_pass1
                             up_tensors = []
                             for bi in range(b_size):
                                 im_p1 = Image.fromarray(u8_p1[bi], mode="RGB")
@@ -695,12 +712,18 @@ class SDXLPipelineManager:
                                 t_up = torch.from_numpy(np.array(im_up)).to(device=self.device, dtype=torch.float32)
                                 t_up = t_up.permute(2, 0, 1).div_(127.5).sub_(1.0)
                                 up_tensors.append(t_up)
+                            stacked_up = torch.stack(up_tensors)
+                            del up_tensors
+                            self._defrag_vram_if_constrained()
                             samples = bundle.vae.encode(
-                                torch.stack(up_tensors),
+                                stacked_up,
                                 use_triton=self._eff_triton(),
                                 enable_tiling=self.opts.enable_tiled_vae,
                                 tile_threshold_pixels=self._eff_tile_px(),
+                                tile_latent=self._eff_vae_tile_lat(),
                             ).float()
+                            del stacked_up
+                            self._defrag_vram_if_constrained()
 
                         if trunc_y > 0 or trunc_x > 0:
                             samples = samples[
@@ -736,11 +759,11 @@ class SDXLPipelineManager:
                                 w_lat=samples.shape[3],
                                 cfg_scale=p.cfg_scale,
                                 pad_cond_uncond=self.opts.pad_cond_uncond,
-                                use_cudagraph=self.opts.use_cudagraph,
-                                use_triton=self.opts.use_triton_kernels,
-                                use_l2_persistence=self.opts.use_l2_persistence,
-                                attn_backend=self.opts.attention_backend,
-                                enable_fp8=self.opts.enable_fp8_linear,
+                                use_cudagraph=self._eff_cudagraph(b_size, samples.shape[2], samples.shape[3]),
+                                use_triton=self._eff_triton(),
+                                use_l2_persistence=self._eff_l2(),
+                                attn_backend=self._eff_attn_backend(),
+                                enable_fp8=self._eff_fp8(),
                                 enable_late_cfg=self.opts.enable_late_cfg_cache,
                                 late_cfg_start_ratio=self.opts.late_cfg_start_ratio,
                                 enable_deepcache=self.opts.enable_deepcache,
@@ -922,6 +945,7 @@ class SDXLPipelineManager:
         out = rgb * keep + filled * alpha
         return Image.fromarray(out.astype(np.uint8), mode="RGB")
 
+    @torch.inference_mode()
     def img2img(self, p: Img2ImgParams) -> GenerationResult:
         if p.init_image is None:
             raise ValueError("img2img requires an input image")
@@ -1030,7 +1054,9 @@ class SDXLPipelineManager:
                     use_triton=self._eff_triton(),
                     enable_tiling=self.opts.enable_tiled_vae,
                     tile_threshold_pixels=self._eff_tile_px(),
+                    tile_latent=self._eff_vae_tile_lat(),
                 ).float()
+                del init_tensor, init_arr
                 timings["vae_encode_ms"] = (time.perf_counter() - t_ve) * 1000.0
 
                 # Exact A1111 `mask_round=True`: binary {0, 1} latent mask prevents multi-step fractional latent smearing,
@@ -1138,11 +1164,11 @@ class SDXLPipelineManager:
                             w_lat=w_lat,
                             cfg_scale=p.cfg_scale,
                             pad_cond_uncond=self.opts.pad_cond_uncond,
-                            use_cudagraph=self.opts.use_cudagraph,
-                            use_triton=self.opts.use_triton_kernels,
-                            use_l2_persistence=self.opts.use_l2_persistence,
-                            attn_backend=self.opts.attention_backend,
-                            enable_fp8=self.opts.enable_fp8_linear,
+                            use_cudagraph=self._eff_cudagraph(b_size, h_lat, w_lat),
+                            use_triton=self._eff_triton(),
+                            use_l2_persistence=self._eff_l2(),
+                            attn_backend=self._eff_attn_backend(),
+                            enable_fp8=self._eff_fp8(),
                             enable_late_cfg=self.opts.enable_late_cfg_cache,
                             late_cfg_start_ratio=self.opts.late_cfg_start_ratio,
                             enable_deepcache=self.opts.enable_deepcache,
