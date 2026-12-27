@@ -355,7 +355,6 @@ class SDXLPipelineManager:
             crop_left=self.opts.sdxl_crop_left,
             emphasis_mode=self.opts.emphasis,
             comma_padding_backtrack=self.opts.comma_padding_backtrack,
-            use_triton=self._eff_triton(),
         )
         str_to_cond = {
             s: {"crossattn": conds_batch["crossattn"][i : i + 1], "vector": conds_batch["vector"][i : i + 1]}

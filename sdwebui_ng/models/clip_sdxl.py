@@ -21,8 +21,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.clip.tokenization_clip import CLIPTokenizer
 
-from sdwebui_ng.kernels import fused_layernorm
-
 
 PromptChunk = namedtuple("PromptChunk", ["tokens", "multipliers", "fixes"])
 PromptChunkFix = namedtuple("PromptChunkFix", ["offset", "embedding"])
@@ -100,11 +98,9 @@ class _CLIPLLayer(nn.Module):
         self.mlp = _CLIPLMLP(dim, hidden)
         self.layer_norm2 = nn.LayerNorm(dim, eps=1e-5)
 
-    def forward(self, x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
-        n1 = fused_layernorm(x, self.layer_norm1.weight, self.layer_norm1.bias, 1e-5) if use_triton and x.is_cuda else self.layer_norm1(x)
-        x = x + self.self_attn(n1)
-        n2 = fused_layernorm(x, self.layer_norm2.weight, self.layer_norm2.bias, 1e-5) if use_triton and x.is_cuda else self.layer_norm2(x)
-        x = x + self.mlp(n2)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.layer_norm1(x))
+        x = x + self.mlp(self.layer_norm2(x))
         return x
 
 
@@ -153,14 +149,13 @@ class SDXLClipLModel(nn.Module):
         clip_skip: int = 2,
         sdxl_clip_l_skip: bool = False,
         fixes: list[list[PromptChunkFix]] | None = None,
-        use_triton: bool = True,
     ) -> torch.Tensor:
         # Match HF hidden_states: [0] = embeddings, [1..12] = after layer 0..11 (before final_layer_norm)
         target_idx = (13 - clip_skip) if sdxl_clip_l_skip else 11
         target_idx = max(1, min(12, target_idx))
         x = self.text_model.embeddings(tokens, fixes=fixes)
         for i in range(target_idx):
-            x = self.text_model.encoder.layers[i](x, use_triton=use_triton)
+            x = self.text_model.encoder.layers[i](x)
         return x
 
 
@@ -205,11 +200,9 @@ class _OpenCLIPResBlock(nn.Module):
         self.ln_2 = nn.LayerNorm(dim, eps=1e-5)
         self.mlp = _OpenCLIPMLP(dim, hidden)
 
-    def forward(self, x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
-        n1 = fused_layernorm(x, self.ln_1.weight, self.ln_1.bias, 1e-5) if use_triton and x.is_cuda else self.ln_1(x)
-        x = x + self.attn(n1)
-        n2 = fused_layernorm(x, self.ln_2.weight, self.ln_2.bias, 1e-5) if use_triton and x.is_cuda else self.ln_2(x)
-        x = x + self.mlp(n2)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.ln_1(x))
+        x = x + self.mlp(self.ln_2(x))
         return x
 
 
@@ -234,7 +227,6 @@ class SDXLOpenCLIPBigGModel(nn.Module):
         self,
         tokens: torch.Tensor,
         fixes: list[list[PromptChunkFix]] | None = None,
-        use_triton: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.token_embedding(tokens)
         if fixes:
@@ -248,7 +240,7 @@ class SDXLOpenCLIPBigGModel(nn.Module):
         for i, block in enumerate(self.transformer.resblocks):
             if i == num_blocks - 1:
                 penultimate = x
-            x = block(x, use_triton=use_triton)
+            x = block(x)
         o = self.ln_final(x)
         eot_indices = tokens.argmax(dim=-1)
         pooled = o[torch.arange(o.shape[0], device=o.device), eot_indices] @ self.text_projection
@@ -404,7 +396,6 @@ class SDXLDualConditioner(nn.Module):
         crop_left: int = 0,
         emphasis_mode: str = "Original",
         comma_padding_backtrack: int = 20,
-        use_triton: bool = True,
     ) -> dict[str, torch.Tensor]:
         device = next(self.clip_l.parameters()).device
         dtype = next(self.clip_l.parameters()).dtype
@@ -450,7 +441,6 @@ class SDXLDualConditioner(nn.Module):
         empty_g = self._empty_chunk(is_openclip=True)
 
         # Collect unique uncached 77-token chunks across the entire batch * num_chunks!
-        use_triton_flag = bool(use_triton and device.type == "cuda")
         missing_l: dict[tuple[Any, ...], PromptChunk] = {}
         keys_l: list[list[tuple[Any, ...]]] = []
         for c_idx in range(num_chunks):
@@ -462,7 +452,6 @@ class SDXLDualConditioner(nn.Module):
                     tuple(round(m, 6) for m in ch.multipliers),
                     clip_skip if sdxl_clip_l_skip else -1,
                     emphasis_mode,
-                    use_triton_flag,
                 )
                 row_keys.append(key)
                 if key not in self._chunk_cache_l and key not in missing_l:
@@ -479,7 +468,6 @@ class SDXLDualConditioner(nn.Module):
                     tuple(ch.tokens),
                     tuple(round(m, 6) for m in ch.multipliers),
                     emphasis_mode,
-                    use_triton_flag,
                 )
                 row_keys.append(key)
                 if key not in self._chunk_cache_g and key not in missing_g:
@@ -496,12 +484,12 @@ class SDXLDualConditioner(nn.Module):
             if self._stream_g is not None and main_stream is not None:
                 self._stream_g.wait_stream(main_stream)
                 with torch.cuda.stream(self._stream_g):
-                    z_g_raw, pooled_g_raw = self.clip_g(g_toks, use_triton=use_triton)
+                    z_g_raw, pooled_g_raw = self.clip_g(g_toks)
                     z_g_out = torch.stack(
                         [self._apply_emphasis(z_g_raw[i], g_mults[i], emphasis_mode) for i in range(len(g_keys_list))]
                     )
             else:
-                z_g_raw, pooled_g_raw = self.clip_g(g_toks, use_triton=use_triton)
+                z_g_raw, pooled_g_raw = self.clip_g(g_toks)
                 z_g_out = torch.stack(
                     [self._apply_emphasis(z_g_raw[i], g_mults[i], emphasis_mode) for i in range(len(g_keys_list))]
                 )
@@ -514,7 +502,6 @@ class SDXLDualConditioner(nn.Module):
                 l_toks,
                 clip_skip=clip_skip,
                 sdxl_clip_l_skip=sdxl_clip_l_skip,
-                use_triton=use_triton,
             )
             for i, k in enumerate(l_keys_list):
                 self._chunk_cache_l[k] = self._apply_emphasis(z_l_raw[i], l_mults[i], emphasis_mode)
