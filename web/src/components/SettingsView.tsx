@@ -141,7 +141,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, on
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSave(draft);
+      const {
+        sd_model_checkpoint: _ck,
+        sd_vae: _vae,
+        models_dir: _md,
+        embeddings_dir: _ed,
+        outputs_dir: _od,
+        legacy_outputs_dir: _lod,
+        ...settingsPayload
+      } = draft;
+      await onSave(settingsPayload);
     } finally {
       setSaving(false);
     }

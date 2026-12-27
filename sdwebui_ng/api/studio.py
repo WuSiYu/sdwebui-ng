@@ -246,6 +246,26 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             raise HTTPException(status_code=404, detail="Image file not found")
         return target
 
+    def _resolve_valid_checkpoints(pm: SDXLPipelineManager) -> tuple[list[str], str]:
+        """Returns discovered checkpoints and heals stale/missing sd_model_checkpoint values."""
+        ckpts = list(pm.list_checkpoints())
+        cur = (pm.opts.sd_model_checkpoint or "").strip()
+        if pm.bundle is not None and pm.bundle.checkpoint_path.is_file():
+            bname = pm.bundle.checkpoint_path.name
+            if bname not in ckpts:
+                ckpts.insert(0, bname)
+            return ckpts, bname
+        if cur and cur in ckpts:
+            return ckpts, cur
+        if cur and Path(cur).is_file():
+            cname = Path(cur).name
+            if cname not in ckpts:
+                ckpts.insert(0, cname)
+            return ckpts, cname
+        healed = ckpts[0] if ckpts else ""
+        pm.opts.sd_model_checkpoint = healed
+        return ckpts, healed
+
     def _status_payload() -> dict[str, Any]:
         pm = _pipe()
         opts = pm.opts
@@ -276,8 +296,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             flags.append("FP8")
         if hw.offload_clip_to_cpu:
             flags.append("CLIP-Offload")
-        ckpt_list = pm.list_checkpoints()
-        active_ckpt = opts.sd_model_checkpoint or (ckpt_list[0] if ckpt_list else "")
+        _ckpt_list, active_ckpt = _resolve_valid_checkpoints(pm)
         return {
             "gpu_name": gpu_name,
             "vram_allocated_gb": round(vram_alloc, 2),
@@ -299,9 +318,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         opts = pm.opts
         pm.lora_manager.refresh()
         upscalers = list_available_upscalers(opts.models_dir)
-        checkpoints = pm.list_checkpoints()
-        if not opts.sd_model_checkpoint and checkpoints:
-            opts.sd_model_checkpoint = checkpoints[0]
+        checkpoints, _ = _resolve_valid_checkpoints(pm)
         vaes = pm.list_vaes()
         has_legacy = Path(opts.legacy_outputs_dir).is_dir()
         sources = (
@@ -312,7 +329,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         return {
             "status": _status_payload(),
             "presets": _build_preset_specs(),
-            "checkpoints": checkpoints or ([opts.sd_model_checkpoint] if opts.sd_model_checkpoint else []),
+            "checkpoints": checkpoints,
             "vaes": vaes,
             "loras": sorted(pm.lora_manager.available_loras.keys()),
             "samplers": [s.name for s in SAMPLER_SPECS],
@@ -422,14 +439,13 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     def studio_refresh() -> dict[str, Any]:
         pm = _pipe()
         pm.lora_manager.refresh()
-        ckpts = pm.list_checkpoints()
-        if not pm.opts.sd_model_checkpoint and ckpts:
-            pm.opts.sd_model_checkpoint = ckpts[0]
+        ckpts, _ = _resolve_valid_checkpoints(pm)
         return {
-            "checkpoints": ckpts or ([pm.opts.sd_model_checkpoint] if pm.opts.sd_model_checkpoint else []),
+            "checkpoints": ckpts,
             "vaes": pm.list_vaes(),
             "loras": sorted(pm.lora_manager.available_loras.keys()),
             "status": _status_payload(),
+            "options": pm.opts.to_dict(),
         }
 
     @router.post("/preset")
@@ -487,13 +503,10 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         old_vp = opts.vae_precision
         opts.update_from_dict(updates)
         opts.save()
-        if (
-            opts.sd_model_checkpoint != old_ckpt
-            or opts.sd_vae != old_vae
-            or opts.vae_precision != old_vp
-        ):
-            if pm.bundle is not None or opts.sd_model_checkpoint != old_ckpt or opts.sd_vae != old_vae:
-                pm.ensure_loaded(opts.sd_model_checkpoint)
+        ckpt_changed = opts.sd_model_checkpoint != old_ckpt and bool(opts.sd_model_checkpoint)
+        vae_changed = opts.sd_vae != old_vae or opts.vae_precision != old_vp
+        if ckpt_changed or (vae_changed and (pm.bundle is not None or bool(pm.list_checkpoints()))):
+            pm.ensure_loaded(opts.sd_model_checkpoint)
         return {"status": _status_payload(), "options": opts.to_dict()}
 
     @router.post("/txt2img")

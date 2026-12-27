@@ -42,10 +42,13 @@ export const studioApi = {
       { method: "POST" }
     ),
   refresh: () =>
-    jsonReq<{ checkpoints: string[]; vaes: string[]; loras: string[]; status: EngineStatus }>(
-      "/api/studio/refresh",
-      { method: "POST" }
-    ),
+    jsonReq<{
+      checkpoints: string[];
+      vaes: string[];
+      loras: string[];
+      status: EngineStatus;
+      options?: Record<string, any>;
+    }>("/api/studio/refresh", { method: "POST" }),
   setPreset: (preset_id: string) =>
     jsonReq<{ status: EngineStatus; options: Record<string, any> }>("/api/studio/preset", {
       method: "POST",

@@ -359,11 +359,9 @@ def build_api_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         old_vp = pm.opts.vae_precision
         pm.opts.update_from_dict(updates)
         pm.opts.save()
-        if (
-            pm.opts.sd_model_checkpoint != old_ckpt
-            or pm.opts.sd_vae != old_vae
-            or pm.opts.vae_precision != old_vp
-        ):
+        ckpt_changed = pm.opts.sd_model_checkpoint != old_ckpt and bool(pm.opts.sd_model_checkpoint)
+        vae_changed = pm.opts.sd_vae != old_vae or pm.opts.vae_precision != old_vp
+        if ckpt_changed or (vae_changed and (pm.bundle is not None or bool(pm.list_checkpoints()))):
             pm.ensure_loaded(pm.opts.sd_model_checkpoint)
         return pm.opts.to_dict()
 

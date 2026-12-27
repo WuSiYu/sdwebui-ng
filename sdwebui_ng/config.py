@@ -68,7 +68,7 @@ class EngineOptions:
     show_progress_every_n_steps: int = 5
     show_tqdm: bool = True
 
-    # Directories
+    # Runtime Directories (resolved from CLI flags or host auto-detection; not persisted into config.json)
     models_dir: str = field(
         default_factory=lambda: str(
             LEGACY_WEBUI_ROOT / "models" if (LEGACY_WEBUI_ROOT / "models").exists() else WORKSPACE_ROOT / "models"
@@ -83,6 +83,7 @@ class EngineOptions:
     )
     outputs_dir: str = field(default_factory=lambda: str(WORKSPACE_ROOT / "outputs"))
     legacy_outputs_dir: str = field(default_factory=lambda: str(LEGACY_WEBUI_ROOT / "outputs"))
+    _config_path: Path | None = field(default=None, init=False, repr=False, compare=False)
 
     def ensure_local_dirs(self) -> None:
         """Ensures local workspace model/output directories exist without touching read-only external mounts."""
@@ -99,21 +100,32 @@ class EngineOptions:
             pass
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {k: v for k, v in asdict(self).items() if not k.startswith("_")}
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        transient_dirs = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir"}
+        return {k: v for k, v in self.to_dict().items() if k not in transient_dirs}
 
     def update_from_dict(self, data: dict[str, Any]) -> None:
+        transient_dirs = {"models_dir", "embeddings_dir", "outputs_dir", "legacy_outputs_dir"}
         for k, v in data.items():
+            if k.startswith("_") or k in transient_dirs:
+                continue
             if hasattr(self, k):
                 setattr(self, k, v)
 
     def save(self, path: Path | None = None) -> None:
-        target = path or (WORKSPACE_ROOT / "config.json")
-        target.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        target = path or self._config_path
+        if target is None:
+            # Unbound in-memory EngineOptions instance (e.g. unit tests): never clobber workspace config.json!
+            return
+        target.write_text(json.dumps(self.to_persisted_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path | None = None) -> EngineOptions:
         target = path or (WORKSPACE_ROOT / "config.json")
         opts = cls()
+        opts._config_path = target
         if target.exists():
             try:
                 opts.update_from_dict(json.loads(target.read_text(encoding="utf-8")))

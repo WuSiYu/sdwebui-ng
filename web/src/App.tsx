@@ -669,6 +669,7 @@ export const App: React.FC = () => {
               vaes: res.vaes,
               loras: res.loras,
               status: res.status,
+              options: res.options || p.options,
             }
           : p
       );
@@ -759,14 +760,21 @@ export const App: React.FC = () => {
             </label>
             <select
               value={boot?.status.checkpoint || ""}
-              onChange={(e) => handleCheckpointChange(e.target.value)}
-              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none truncate"
+              disabled={(boot?.checkpoints || []).length === 0}
+              onChange={(e) => {
+                if (e.target.value) handleCheckpointChange(e.target.value);
+              }}
+              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none truncate disabled:opacity-60"
             >
-              {(boot?.checkpoints || []).map((ck) => (
-                <option key={ck} value={ck}>
-                  {ck}
-                </option>
-              ))}
+              {(boot?.checkpoints || []).length === 0 ? (
+                <option value="">{t("未发现模型", "No checkpoint found")}</option>
+              ) : (
+                (boot?.checkpoints || []).map((ck) => (
+                  <option key={ck} value={ck}>
+                    {ck}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
