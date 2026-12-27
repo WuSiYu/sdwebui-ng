@@ -25,7 +25,10 @@ class _CapturedGraphSlot:
     static_x_lat: torch.Tensor
     static_c_in: torch.Tensor
     static_c_out: torch.Tensor
+    static_c_skip: torch.Tensor
     static_cfg: torch.Tensor
+    static_cfg_rescale: torch.Tensor | None
+    static_cond_denoised: torch.Tensor | None
     static_rb_embs: list[torch.Tensor]
     static_cross_kvs: list[tuple[torch.Tensor, torch.Tensor]]
     static_cross_mask: torch.Tensor | None
@@ -56,6 +59,7 @@ class CUDAGraphUNetRunner:
         static_x_lat: torch.Tensor,
         static_c_in: torch.Tensor,
         static_c_out: torch.Tensor,
+        static_c_skip: torch.Tensor,
         static_cfg: torch.Tensor,
         static_rb_embs: list[torch.Tensor],
         static_cross_kvs: list[tuple[torch.Tensor, torch.Tensor]],
@@ -66,6 +70,8 @@ class CUDAGraphUNetRunner:
         use_triton: bool,
         attn_backend: str,
         enable_fp8: bool,
+        static_cfg_rescale: torch.Tensor | None = None,
+        static_cond_denoised: torch.Tensor | None = None,
     ) -> None:
         unet_dtype = self.unet.time_embed[0].weight.dtype
         x_scaled = (static_x_lat * static_c_in).to(dtype=unet_dtype).contiguous(memory_format=torch.channels_last)
@@ -90,6 +96,9 @@ class CUDAGraphUNetRunner:
                 out_buf=static_denoised,
                 delta_buf=static_delta,
                 mode=2,
+                c_skip=static_c_skip,
+                cfg_rescale_tensor=static_cfg_rescale,
+                cond_out_buf=static_cond_denoised,
             )
             return
 
@@ -138,6 +147,9 @@ class CUDAGraphUNetRunner:
             out_buf=static_denoised,
             delta_buf=static_delta,
             mode=cfg_mode,
+            c_skip=static_c_skip,
+            cfg_rescale_tensor=static_cfg_rescale,
+            cond_out_buf=static_cond_denoised,
         )
 
     def _get_or_capture_slot(
@@ -154,6 +166,7 @@ class CUDAGraphUNetRunner:
         use_l2_persistence: bool,
         shared_delta_buf: torch.Tensor,
         shared_deep_buf: torch.Tensor | None,
+        has_cfg_rescale: bool = False,
     ) -> _CapturedGraphSlot:
         key = (
             kind,
@@ -165,6 +178,7 @@ class CUDAGraphUNetRunner:
             use_triton,
             attn_backend if kind != "shallow_deep" else "none",
             enable_fp8 if kind != "shallow_deep" else False,
+            bool(has_cfg_rescale),
         )
         if key in self._slots:
             self._slots.move_to_end(key)
@@ -212,7 +226,12 @@ class CUDAGraphUNetRunner:
         static_x_lat = torch.zeros((b_img, 4, h_lat, w_lat), device=device, dtype=torch.float32)
         static_c_in = torch.ones((1,), device=device, dtype=torch.float32)
         static_c_out = torch.full((1,), -1.0, device=device, dtype=torch.float32)
+        static_c_skip = torch.ones((1,), device=device, dtype=torch.float32)
         static_cfg = torch.full((1,), 7.0, device=device, dtype=torch.float32)
+        static_cfg_rescale = (
+            torch.full((1,), 0.7, device=device, dtype=torch.float32) if has_cfg_rescale else None
+        )
+        static_cond_denoised = torch.zeros_like(static_x_lat) if has_cfg_rescale else None
         static_denoised = torch.zeros_like(static_x_lat)
 
         main_stream = torch.cuda.current_stream(device)
@@ -231,6 +250,7 @@ class CUDAGraphUNetRunner:
                     static_x_lat,
                     static_c_in,
                     static_c_out,
+                    static_c_skip,
                     static_cfg,
                     static_rb_embs,
                     static_cross_kvs,
@@ -241,6 +261,8 @@ class CUDAGraphUNetRunner:
                     use_triton,
                     attn_backend,
                     enable_fp8,
+                    static_cfg_rescale,
+                    static_cond_denoised,
                 )
         cap_stream.synchronize()
 
@@ -252,6 +274,7 @@ class CUDAGraphUNetRunner:
                 static_x_lat,
                 static_c_in,
                 static_c_out,
+                static_c_skip,
                 static_cfg,
                 static_rb_embs,
                 static_cross_kvs,
@@ -262,6 +285,8 @@ class CUDAGraphUNetRunner:
                 use_triton,
                 attn_backend,
                 enable_fp8,
+                static_cfg_rescale,
+                static_cond_denoised,
             )
         main_stream.wait_stream(cap_stream)
 
@@ -271,7 +296,10 @@ class CUDAGraphUNetRunner:
             static_x_lat=static_x_lat,
             static_c_in=static_c_in,
             static_c_out=static_c_out,
+            static_c_skip=static_c_skip,
             static_cfg=static_cfg,
+            static_cfg_rescale=static_cfg_rescale,
+            static_cond_denoised=static_cond_denoised,
             static_rb_embs=static_rb_embs,
             static_cross_kvs=static_cross_kvs,
             static_cross_mask=static_cross_mask,
@@ -374,6 +402,7 @@ class PreparedTrajectoryDenoiser:
         h_lat: int,
         w_lat: int,
         cfg_scale: float,
+        cfg_rescale: float = 0.0,
         pad_cond_uncond: bool = False,
         use_cudagraph: bool = True,
         use_triton: bool = True,
@@ -402,6 +431,7 @@ class PreparedTrajectoryDenoiser:
         self.h_lat = h_lat
         self.w_lat = w_lat
         self.cfg_scale = float(cfg_scale)
+        self.cfg_rescale = max(0.0, min(1.0, float(cfg_rescale)))
         self.use_cudagraph = use_cudagraph and self.device.type == "cuda"
         self.use_triton = use_triton
         self.use_l2_persistence = use_l2_persistence
@@ -633,7 +663,15 @@ class PreparedTrajectoryDenoiser:
     ) -> torch.Tensor:
         branch_id = self._step_to_branch[min(call_idx, len(self._step_to_branch) - 1)]
         br = self._branches[branch_id]
-        c_out, c_in = self.schedule.get_scalings(sigma_scalar.view(1))
+        if hasattr(self.schedule, "get_full_scalings"):
+            c_skip, c_out, c_in = self.schedule.get_full_scalings(sigma_scalar.view(1))
+        else:
+            c_out, c_in = self.schedule.get_scalings(sigma_scalar.view(1))
+            c_skip = torch.ones_like(c_out)
+        has_rescale = self.cfg_rescale > 1e-5
+        rescale_t = (
+            torch.tensor([self.cfg_rescale], device=self.device, dtype=torch.float32) if has_rescale else None
+        )
 
         # Fetch precomputed step acceleration kind (`full` / `full_save_deep` / `shallow_deep` / `single_cond`)
         kind = self._step_kinds[min(max(0, sched_step), len(self._step_kinds) - 1)]
@@ -711,6 +749,8 @@ class PreparedTrajectoryDenoiser:
                     out_buf=out_buf,
                     delta_buf=self.shared_delta_buf,
                     mode=1,
+                    c_skip=c_skip,
+                    cfg_rescale_tensor=rescale_t,
                 )
                 return out_buf
 
@@ -742,6 +782,8 @@ class PreparedTrajectoryDenoiser:
                     out_buf=den_box,
                     delta_buf=delta_box,
                     mode=2,
+                    c_skip=c_skip,
+                    cfg_rescale_tensor=rescale_t,
                 )
             else:
                 x_box_in = torch.cat([x_box_scaled, x_box_scaled], dim=0)
@@ -766,6 +808,8 @@ class PreparedTrajectoryDenoiser:
                     out_buf=den_box,
                     delta_buf=delta_box,
                     mode=1,
+                    c_skip=c_skip,
+                    cfg_rescale_tensor=rescale_t,
                 )
                 self.shared_delta_buf[:, :, y0:y1, x0:x1].copy_(delta_box)
 
@@ -781,6 +825,7 @@ class PreparedTrajectoryDenoiser:
                 x_lat,
                 c_in,
                 c_out,
+                c_skip,
                 torch.tensor([self.cfg_scale], device=self.device, dtype=torch.float32),
                 step_rbs,
                 kvs,
@@ -791,6 +836,8 @@ class PreparedTrajectoryDenoiser:
                 self.use_triton,
                 self.attn_backend,
                 step_fp8,
+                rescale_t,
+                None,
             )
             return out_buf
 
@@ -808,6 +855,7 @@ class PreparedTrajectoryDenoiser:
                 use_l2_persistence=self.use_l2_persistence,
                 shared_delta_buf=self.shared_delta_buf,
                 shared_deep_buf=self.shared_deep_buf,
+                has_cfg_rescale=has_rescale,
             )
         except (torch.OutOfMemoryError, RuntimeError):
             # Graceful fallback to eager fused-Triton execution when high-res capture exceeds VRAM or WDDM limits
@@ -824,6 +872,7 @@ class PreparedTrajectoryDenoiser:
                 x_lat,
                 c_in,
                 c_out,
+                c_skip,
                 torch.tensor([self.cfg_scale], device=self.device, dtype=torch.float32),
                 step_rbs,
                 kvs,
@@ -834,6 +883,8 @@ class PreparedTrajectoryDenoiser:
                 self.use_triton,
                 self.attn_backend,
                 step_fp8,
+                rescale_t,
+                None,
             )
             return out_buf
 
@@ -846,7 +897,10 @@ class PreparedTrajectoryDenoiser:
                 slot.static_x_lat.copy_(x_lat)
                 slot.static_c_in.copy_(c_in)
                 slot.static_c_out.copy_(c_out)
+                slot.static_c_skip.copy_(c_skip)
                 slot.static_cfg.fill_(self.cfg_scale)
+                if slot.static_cfg_rescale is not None:
+                    slot.static_cfg_rescale.fill_(self.cfg_rescale)
                 for dst_rb, src_rb in zip(slot.static_rb_embs, step_rbs):
                     dst_rb.copy_(src_rb)
 
@@ -866,7 +920,10 @@ class PreparedTrajectoryDenoiser:
         slot.static_x_lat.copy_(x_lat)
         slot.static_c_in.copy_(c_in)
         slot.static_c_out.copy_(c_out)
+        slot.static_c_skip.copy_(c_skip)
         slot.static_cfg.fill_(self.cfg_scale)
+        if slot.static_cfg_rescale is not None:
+            slot.static_cfg_rescale.fill_(self.cfg_rescale)
         for dst_rb, src_rb in zip(slot.static_rb_embs, step_rbs):
             dst_rb.copy_(src_rb)
 

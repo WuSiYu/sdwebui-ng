@@ -12,7 +12,7 @@ import torch
 class DiscreteEpsSchedule:
     """
     Exact match to `sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization`
-    + `k_diffusion.external.CompVisDenoiser`.
+    + `CompVisDenoiser` (`prediction_type="eps"`) and `CompVisVDenoiser` (`prediction_type="v_pred"`, optional `ztsnr=True`).
     """
 
     def __init__(
@@ -22,16 +22,37 @@ class DiscreteEpsSchedule:
         linear_end: float = 0.0120,
         quantize: bool = False,
         device: str | torch.device = "cuda",
+        prediction_type: str = "eps",
+        ztsnr: bool = False,
     ) -> None:
         self.num_timesteps = num_timesteps
         self.quantize = quantize
+        self.prediction_type = "v_pred" if prediction_type in ("v_pred", "v_pred_ztsnr", "v") else "eps"
+        self.ztsnr = bool(ztsnr or prediction_type == "v_pred_ztsnr")
+
         betas = (
             torch.linspace(linear_start**0.5, linear_end**0.5, num_timesteps, dtype=torch.float64) ** 2
         ).numpy()
         alphas = 1.0 - betas
         alphas_cumprod_np = np.cumprod(alphas, axis=0)
-        self.alphas_cumprod = torch.tensor(alphas_cumprod_np, dtype=torch.float32, device=device)
-        self.sigmas = ((1.0 - self.alphas_cumprod) / self.alphas_cumprod) ** 0.5
+        base_ac = torch.tensor(alphas_cumprod_np, dtype=torch.float32, device=device)
+        self.base_sigmas = ((1.0 - base_ac) / base_ac) ** 0.5
+        self.base_log_sigmas = self.base_sigmas.log()
+
+        if self.ztsnr:
+            # Exact ComfyUI `rescale_zero_terminal_snr_sigmas` (`alphas_bar[-1] = 4.8973451890853435e-08`, sigma_max ~ 4518.8)
+            ab_sqrt = base_ac.sqrt()
+            a0 = ab_sqrt[0].clone()
+            a_t = ab_sqrt[-1].clone()
+            ab_sqrt = (ab_sqrt - a_t) * (a0 / (a0 - a_t))
+            ab = ab_sqrt ** 2
+            ab[-1] = 4.8973451890853435e-08
+            self.alphas_cumprod = ab
+            self.sigmas = ((1.0 - ab) / ab) ** 0.5
+        else:
+            self.alphas_cumprod = base_ac
+            self.sigmas = self.base_sigmas
+
         self.log_sigmas = self.sigmas.log()
 
     @property
@@ -42,20 +63,46 @@ class DiscreteEpsSchedule:
     def sigma_max(self) -> float:
         return float(self.sigmas[-1].item())
 
-    def sigma_to_t(self, sigma: torch.Tensor, quantize: bool | None = None) -> torch.Tensor:
-        q = self.quantize if quantize is None else quantize
-        sigma_d = sigma.to(device=self.log_sigmas.device, dtype=torch.float32)
+    @property
+    def base_sigma_min(self) -> float:
+        return float(self.base_sigmas[0].item())
+
+    @property
+    def base_sigma_max(self) -> float:
+        return float(self.base_sigmas[-1].item())
+
+    @staticmethod
+    def _interp_sigma_to_t(sigma: torch.Tensor, ref_log_sigmas: torch.Tensor, quantize: bool) -> torch.Tensor:
+        sigma_d = sigma.to(device=ref_log_sigmas.device, dtype=torch.float32)
         log_sigma = sigma_d.log()
-        dists = log_sigma - self.log_sigmas[:, None]
-        if q:
+        dists = log_sigma - ref_log_sigmas[:, None]
+        if quantize:
             return dists.abs().argmin(dim=0).view(sigma.shape)
-        low_idx = dists.ge(0).cumsum(dim=0).argmax(dim=0).clamp(max=self.log_sigmas.shape[0] - 2)
+        low_idx = dists.ge(0).cumsum(dim=0).argmax(dim=0).clamp(max=ref_log_sigmas.shape[0] - 2)
         high_idx = low_idx + 1
-        low = self.log_sigmas[low_idx]
-        high = self.log_sigmas[high_idx]
+        low = ref_log_sigmas[low_idx]
+        high = ref_log_sigmas[high_idx]
         w = ((low - log_sigma) / (low - high)).clamp(0.0, 1.0)
         t = (1.0 - w) * low_idx + w * high_idx
         return t.view(sigma.shape)
+
+    def sigma_to_t(self, sigma: torch.Tensor, quantize: bool | None = None) -> torch.Tensor:
+        q = self.quantize if quantize is None else quantize
+        return self._interp_sigma_to_t(sigma, self.log_sigmas, q)
+
+    def base_sigma_to_t(self, sigma: torch.Tensor, quantize: bool = False) -> torch.Tensor:
+        return self._interp_sigma_to_t(sigma, self.base_log_sigmas, quantize)
+
+    def map_base_sigmas(self, base_sigs: torch.Tensor) -> torch.Tensor:
+        """Maps canonical [14.6146 .. 0.0292] sigmas onto the active ZTSNR schedule via continuous timestep `t`."""
+        if not self.ztsnr:
+            return base_sigs
+        out = base_sigs.clone()
+        pos = out > 0
+        if torch.any(pos):
+            t_pos = self.base_sigma_to_t(out[pos], quantize=False)
+            out[pos] = self.t_to_sigma(t_pos).to(device=out.device, dtype=out.dtype)
+        return out
 
     def t_to_sigma(self, t: torch.Tensor) -> torch.Tensor:
         t_f = t.to(device=self.log_sigmas.device, dtype=torch.float32)
@@ -65,11 +112,22 @@ class DiscreteEpsSchedule:
         log_sigma = (1.0 - w) * self.log_sigmas[low_idx] + w * self.log_sigmas[high_idx]
         return log_sigma.exp()
 
-    def get_scalings(self, sigma: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (c_out, c_in) in float32 matching `DiscreteEpsDDPMDenoiser`."""
+    def get_full_scalings(self, sigma: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(c_skip, c_out, c_in)` in float32 for either `eps` or `v_pred` parameterization."""
         s = sigma.float()
-        c_out = -s
-        c_in = 1.0 / (s**2 + 1.0) ** 0.5
+        s2_p1 = s * s + 1.0
+        inv_sqrt = 1.0 / s2_p1.sqrt()
+        if self.prediction_type == "v_pred":
+            c_skip = 1.0 / s2_p1
+            c_out = -s * inv_sqrt
+        else:
+            c_skip = torch.ones_like(s)
+            c_out = -s
+        return c_skip, c_out, inv_sqrt
+
+    def get_scalings(self, sigma: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns `(c_out, c_in)` in float32."""
+        _, c_out, c_in = self.get_full_scalings(sigma)
         return c_out, c_in
 
     def get_uniform_sigmas(self, n: int) -> torch.Tensor:
@@ -196,15 +254,16 @@ def build_sigmas(
 
     key = resolved.lower().strip()
     s_min, s_max = schedule.sigma_min, schedule.sigma_max
+    bs_min, bs_max = schedule.base_sigma_min, schedule.base_sigma_max
 
     if key == "karras":
-        sigmas = get_sigmas_karras(n, s_min, s_max, rho=7.0)
+        sigmas = schedule.map_base_sigmas(get_sigmas_karras(n, bs_min, bs_max, rho=7.0))
         label = "Karras"
     elif key == "exponential":
-        sigmas = get_sigmas_exponential(n, s_min, s_max)
+        sigmas = schedule.map_base_sigmas(get_sigmas_exponential(n, bs_min, bs_max))
         label = "Exponential"
     elif key == "polyexponential":
-        sigmas = get_sigmas_polyexponential(n, s_min, s_max, rho=1.0)
+        sigmas = schedule.map_base_sigmas(get_sigmas_polyexponential(n, bs_min, bs_max, rho=1.0))
         label = "Polyexponential"
     elif key in ("sgm_uniform", "sgm uniform", "sgmuniform"):
         start = schedule.sigma_to_t(torch.tensor(s_max)).item()
@@ -214,17 +273,17 @@ def build_sigmas(
         sigmas = torch.tensor(sigs, dtype=torch.float32)
         label = "SGM Uniform"
     elif key in ("kl_optimal", "kl optimal"):
-        a_min = math.atan(s_min)
-        a_max = math.atan(s_max)
+        a_min = math.atan(bs_min)
+        a_max = math.atan(bs_max)
         idx = torch.arange(n + 1, dtype=torch.float32)
-        sigmas = torch.tan(idx / n * a_min + (1.0 - idx / n) * a_max)
+        sigmas = schedule.map_base_sigmas(torch.tan(idx / n * a_min + (1.0 - idx / n) * a_max))
         label = "KL Optimal"
     elif key in ("align_your_steps", "align your steps", "ays"):
         if n != len(_AYS_SDXL_BASE):
             sigs = _loglinear_interp(_AYS_SDXL_BASE, n) + [0.0]
         else:
             sigs = list(_AYS_SDXL_BASE) + [0.0]
-        sigmas = torch.tensor(sigs, dtype=torch.float32)
+        sigmas = schedule.map_base_sigmas(torch.tensor(sigs, dtype=torch.float32))
         label = "Align Your Steps"
     elif key == "gits":
         if n <= 1:
@@ -233,7 +292,7 @@ def build_sigmas(
             sigs = list(_GITS_120_TABLE[n]) + [0.0]
         else:
             sigs = _loglinear_interp(_GITS_120_TABLE[21], n) + [0.0]
-        sigmas = torch.tensor(sigs, dtype=torch.float32)
+        sigmas = schedule.map_base_sigmas(torch.tensor(sigs, dtype=torch.float32))
         label = "GITS"
     elif key == "simple":
         ss = len(schedule.sigmas) / n
@@ -330,24 +389,25 @@ def build_partial_sigmas(
         sliced = sigmas_all[full_steps - t_enc - 1 :]
         return sliced.cpu(), lbl, full_steps
 
-    s_min, s_max = schedule.sigma_min, schedule.sigma_max
-    sigma_start = karras_equiv_sigma_start(ds, s_min, s_max, rho=7.0)
+    bs_min, bs_max = schedule.base_sigma_min, schedule.base_sigma_max
+    base_sigma_start = karras_equiv_sigma_start(ds, bs_min, bs_max, rho=7.0)
     n = eff_steps + (1 if discard_next_to_last_sigma else 0)
 
     if key in ("align_your_steps", "align your steps", "ays"):
-        sigmas = _subcurve_from_sigma_start(_AYS_SDXL_BASE, sigma_start, n)
+        sigmas = schedule.map_base_sigmas(_subcurve_from_sigma_start(_AYS_SDXL_BASE, base_sigma_start, n))
         lbl = "Align Your Steps"
     elif key == "gits":
-        sigmas = _subcurve_from_sigma_start(_GITS_120_TABLE[21], sigma_start, n)
+        sigmas = schedule.map_base_sigmas(_subcurve_from_sigma_start(_GITS_120_TABLE[21], base_sigma_start, n))
         lbl = "GITS"
     else:
         # Beta redistributed over `[t(sigma_start), t(sigma_min)]`
+        start_t = schedule.base_sigma_to_t(torch.tensor(base_sigma_start, dtype=torch.float32)).item()
+        end_t = schedule.sigma_to_t(torch.tensor(schedule.sigma_min, dtype=torch.float32)).item()
         if n <= 1:
-            sigmas = torch.tensor([float(sigma_start), 0.0], dtype=torch.float32)
+            s0 = float(schedule.t_to_sigma(torch.tensor(start_t, dtype=torch.float32)).item())
+            sigmas = torch.tensor([s0, 0.0], dtype=torch.float32)
         else:
             curve = [stats.beta.ppf(x, beta_alpha, beta_beta) for x in np.linspace(1.0, 0.0, n)]
-            start_t = schedule.sigma_to_t(torch.tensor(sigma_start, dtype=torch.float32)).item()
-            end_t = schedule.sigma_to_t(torch.tensor(s_min, dtype=torch.float32)).item()
             sigs = [schedule.t_to_sigma(torch.tensor(end_t + x * (start_t - end_t))).item() for x in curve] + [0.0]
             sigmas = torch.tensor(sigs, dtype=torch.float32)
         lbl = "Beta"

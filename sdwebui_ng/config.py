@@ -24,6 +24,7 @@ class EngineOptions:
     # Model & VAE
     sd_model_checkpoint: str = ""  # Empty = auto-select first discovered SDXL checkpoint in models/Stable-diffusion
     sd_vae: str = "Automatic"  # "Automatic", "None" (built-in), or filename in models/VAE
+    model_prediction_type: str = "auto"  # "auto" | "eps" | "v_pred_ztsnr" | "v_pred"
     vae_precision: str = "bf16"  # "bf16" (Ampere+ fast & overflow-free; auto-falls back to fp32 on Turing sm_75) or "fp32"
     enable_tiled_vae: bool = True
     tiled_vae_Threshold_px: int = 2048 * 2048  # auto-clamped per GPU VRAM tier or on OOM fallback
@@ -118,6 +119,8 @@ class EngineOptions:
             self.fp8_linear_mode = "off"
         if self.deepcache_mode not in ("off", "balanced", "aggressive"):
             self.deepcache_mode = "off"
+        if self.model_prediction_type not in ("auto", "eps", "v_pred_ztsnr", "v_pred"):
+            self.model_prediction_type = "auto"
 
     def save(self, path: Path | None = None) -> None:
         target = path or self._config_path

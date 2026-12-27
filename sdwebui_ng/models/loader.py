@@ -64,6 +64,53 @@ class LoadedSDXLBundle:
     unet: SDXLUNetModel
     vae: SDXLAutoencoderKL
     load_time_sec: float
+    detected_prediction_type: str = "eps"  # "eps" | "v_pred_ztsnr" | "v_pred"
+
+
+def detect_checkpoint_prediction_type(
+    all_keys: set[str] | list[str],
+    metadata: dict[str, str] | None,
+    stem: str,
+) -> str:
+    """
+    Auto-detects SDXL `eps` vs `v_pred_ztsnr` (Illustrious 2.0 / NoobAI v-pred) vs `v_pred` from:
+    1. Embedded ComfyUI / A1111 sentinel tensor keys (`"v_pred"`, `"ztsnr"`, `"zsnr"`).
+    2. Safetensors `__metadata__` (`modelspec.prediction_type`, `ss_v_parameterization`, `ss_zero_terminal_snr`).
+    3. Filename conventions (`vpred`, `v-pred`, `v_pred`, `ztsnr`, `zsnr`).
+    """
+    key_set = all_keys if isinstance(all_keys, set) else set(all_keys)
+    meta = {str(k).lower(): str(v).lower() for k, v in (metadata or {}).items()}
+    stem_low = stem.lower()
+
+    has_v_key = "v_pred" in key_set
+    has_z_key = ("ztsnr" in key_set) or ("zsnr" in key_set)
+
+    meta_pred = meta.get("modelspec.prediction_type", "") or meta.get("prediction_type", "")
+    meta_v = (
+        meta_pred in ("v", "v_prediction", "v-prediction", "v_pred", "v-pred")
+        or meta.get("ss_v_parameterization") == "true"
+    )
+    meta_z = (
+        meta.get("ss_zero_terminal_snr") == "true"
+        or meta.get("ztsnr") == "true"
+        or meta.get("zsnr") == "true"
+        or any("ztsnr" in v or "zsnr" in v or "zero_terminal_snr" in v for v in meta.values())
+    )
+    meta_any_v = meta_v or any("v-pred" in v or "v_pred" in v or "vpred" in v for v in meta.values())
+
+    stem_v = ("vpred" in stem_low) or ("v-pred" in stem_low) or ("v_pred" in stem_low)
+    stem_z = ("ztsnr" in stem_low) or ("zsnr" in stem_low)
+
+    if has_v_key:
+        # Official NoobAI / Illustrious v-pred checkpoints embed both `v_pred` and `ztsnr` sentinel tensors;
+        # if only `v_pred` key exists without `ztsnr`, check metadata/filename before falling back to `v_pred`.
+        return "v_pred_ztsnr" if (has_z_key or meta_z or stem_z) else "v_pred"
+
+    if meta_any_v or stem_v:
+        no_z = ("no_zsnr" in stem_low) or ("nozsnr" in stem_low) or (meta.get("ss_zero_terminal_snr") == "false")
+        return "v_pred" if no_z else "v_pred_ztsnr"
+
+    return "eps"
 
 
 def discover_sdxl_checkpoints(models_dir: str | Path) -> list[Path]:
@@ -145,7 +192,9 @@ def load_sdxl_checkpoint_fast(
 
     # 2. Stream tensors sequentially from mmap'd safetensors into GPU memory!
     with safe_open(str(ckpt_path), framework="pt", device=dev_str) as f:
-        iter_keys = f.offset_keys() if hasattr(f, "offset_keys") else f.keys()
+        raw_meta = f.metadata() if hasattr(f, "metadata") else None
+        iter_keys = list(f.offset_keys() if hasattr(f, "offset_keys") else f.keys())
+        detected_pred = detect_checkpoint_prediction_type(iter_keys, raw_meta, ckpt_path.stem)
         for key in iter_keys:
             if key.startswith(p_u):
                 sd_unet[key[len(p_u) :]] = f.get_tensor(key).to(dtype=unet_dtype)
@@ -226,4 +275,5 @@ def load_sdxl_checkpoint_fast(
         unet=unet,
         vae=vae,
         load_time_sec=dt,
+        detected_prediction_type=detected_pred,
     )

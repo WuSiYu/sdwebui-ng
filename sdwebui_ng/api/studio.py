@@ -136,6 +136,7 @@ class StudioTxt2ImgRequest(BaseModel):
     sampler_name: str = "DPM++ 2M"
     scheduler: str = "Automatic"
     cfg_scale: float = 8.0
+    cfg_rescale: float = 0.0
     seed: int = -1
     subseed: int = -1
     subseed_strength: float = 0.0
@@ -174,6 +175,7 @@ class StudioImg2ImgRequest(BaseModel):
     sampler_name: str = "DPM++ 2M"
     scheduler: str = "Karras"
     cfg_scale: float = 7.0
+    cfg_rescale: float = 0.0
     denoising_strength: float = 0.75
     seed: int = -1
     subseed: int = -1
@@ -296,6 +298,11 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             flags.append(f"{fp8_tag}-HR" if fm == "hires_only" else fp8_tag)
         if hw.offload_clip_to_cpu:
             flags.append("CLIP-Offload")
+        eff_pred = pm.resolve_prediction_mode()
+        if eff_pred == "v_pred_ztsnr":
+            flags.append("v-pred+ZTSNR")
+        elif eff_pred == "v_pred":
+            flags.append("v-pred")
         _ckpt_list, active_ckpt = _resolve_valid_checkpoints(pm)
         return {
             "gpu_name": gpu_name,
@@ -307,6 +314,8 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             "vae": opts.sd_vae,
             "vae_shorthash": (b.vae_shorthash or "") if b else "",
             "loaded": b is not None,
+            "prediction_type": eff_pred,
+            "detected_prediction_type": b.detected_prediction_type if b else "eps",
             "preset_id": _detect_preset_id(opts, hw),
             "rng_preset_id": _detect_rng_preset_id(opts),
             "engine_flags": flags,
@@ -555,6 +564,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             sampler_name=req.sampler_name,
             scheduler=req.scheduler,
             cfg_scale=float(req.cfg_scale),
+            cfg_rescale=float(req.cfg_rescale),
             seed=int(req.seed),
             subseed=int(req.subseed),
             subseed_strength=float(req.subseed_strength),
@@ -647,6 +657,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             sampler_name=req.sampler_name,
             scheduler=req.scheduler,
             cfg_scale=float(req.cfg_scale),
+            cfg_rescale=float(req.cfg_rescale),
             denoising_strength=float(req.denoising_strength),
             seed=int(req.seed),
             subseed=int(req.subseed),

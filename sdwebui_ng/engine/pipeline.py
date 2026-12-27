@@ -88,6 +88,7 @@ class Txt2ImgParams:
     sampler_name: str = "DPM++ 2M"
     scheduler: str = "Automatic"
     cfg_scale: float = 8.0
+    cfg_rescale: float = 0.0
     seed: int = -1
     subseed: int = -1
     subseed_strength: float = 0.0
@@ -129,6 +130,7 @@ class Img2ImgParams:
     sampler_name: str = "DPM++ 2M"
     scheduler: str = "Karras"
     cfg_scale: float = 7.0
+    cfg_rescale: float = 0.0
     denoising_strength: float = 0.75
     seed: int = -1
     subseed: int = -1
@@ -173,6 +175,9 @@ class SDXLPipelineManager:
         self.bundle: LoadedSDXLBundle | None = None
         self.runner: CUDAGraphUNetRunner | None = None
         self.schedule = DiscreteEpsSchedule(device=self.device)
+        self._schedule_variants: dict[tuple[str, bool], DiscreteEpsSchedule] = {
+            ("eps", False): self.schedule,
+        }
         self.previewer = FastLatentPreviewer(self.device)
         self.lora_manager = LoRAManager(Path(self.opts.models_dir) / "Lora", self.opts.embeddings_dir)
 
@@ -246,6 +251,28 @@ class SDXLPipelineManager:
 
     def _version_tag(self) -> str:
         return format_engine_version_tag(self.opts, self.hw)
+
+    def resolve_prediction_mode(self) -> str:
+        """Returns effective prediction mode (`'eps'` | `'v_pred_ztsnr'` | `'v_pred'`)."""
+        cfg_mode = str(self.opts.model_prediction_type or "auto")
+        if cfg_mode in ("eps", "v_pred_ztsnr", "v_pred"):
+            return cfg_mode
+        if self.bundle is not None and self.bundle.detected_prediction_type in ("eps", "v_pred_ztsnr", "v_pred"):
+            return self.bundle.detected_prediction_type
+        return "eps"
+
+    def _active_schedule(self) -> DiscreteEpsSchedule:
+        mode = self.resolve_prediction_mode()
+        pred = "v_pred" if mode.startswith("v_pred") else "eps"
+        ztsnr = mode == "v_pred_ztsnr"
+        key = (pred, ztsnr)
+        if key not in self._schedule_variants:
+            self._schedule_variants[key] = DiscreteEpsSchedule(
+                device=self.device,
+                prediction_type=pred,
+                ztsnr=ztsnr,
+            )
+        return self._schedule_variants[key]
 
     def _eff_attn_backend(self) -> str:
         if self.opts.attention_backend == "sage_int8" and not self.hw.supports_sage_int8:
@@ -521,12 +548,13 @@ class SDXLPipelineManager:
                 w_px, h_px = w_lat * 8, h_lat * 8
 
                 spec = get_sampler_spec(p.sampler_name)
+                active_sched = self._active_schedule()
                 discard_penult = spec.discard_next_to_last_sigma or self.opts.always_discard_next_to_last_sigma
                 sigmas, sched_label = build_sigmas(
                     p.steps,
                     p.scheduler,
                     spec.default_scheduler,
-                    self.schedule,
+                    active_sched,
                     discard_next_to_last_sigma=discard_penult,
                 )
 
@@ -541,7 +569,7 @@ class SDXLPipelineManager:
                         fix_steps=True,
                         scheduler_name=p.scheduler,
                         default_scheduler_for_sampler=spec.default_scheduler,
-                        schedule=self.schedule,
+                        schedule=active_sched,
                         discard_next_to_last_sigma=discard_penult,
                     )
                     total_steps_per_iter = p.steps + max(0, len(hr_sigmas) - 1)
@@ -620,7 +648,7 @@ class SDXLPipelineManager:
                         eta_noise_seed_delta=ensd,
                     )
                     x = rng.next()
-                    if self.opts.sgm_noise_multiplier:
+                    if self.opts.sgm_noise_multiplier or active_sched.ztsnr:
                         x = x * float(torch.sqrt(1.0 + sigmas[0] ** 2).item())
                     else:
                         x = x * float(sigmas[0].item())
@@ -660,7 +688,7 @@ class SDXLPipelineManager:
 
                     traj1 = PreparedTrajectoryDenoiser(
                         runner=self.runner,
-                        schedule=self.schedule,
+                        schedule=active_sched,
                         cond_sched=_expand_batch(cond_sched),
                         uncond_sched=_expand_batch(uncond_sched),
                         sigmas=sigmas,
@@ -668,6 +696,7 @@ class SDXLPipelineManager:
                         h_lat=h_lat,
                         w_lat=w_lat,
                         cfg_scale=p.cfg_scale,
+                        cfg_rescale=p.cfg_rescale,
                         pad_cond_uncond=self.opts.pad_cond_uncond,
                         use_cudagraph=self._eff_cudagraph(b_size, h_lat, w_lat),
                         use_triton=self._eff_triton(),
@@ -801,7 +830,7 @@ class SDXLPipelineManager:
                                 hr_pre_cfg = dc_mode == "balanced"
                             traj_hr = PreparedTrajectoryDenoiser(
                                 runner=self.runner,
-                                schedule=self.schedule,
+                                schedule=active_sched,
                                 cond_sched=_expand_batch(hr_cond_sched),
                                 uncond_sched=_expand_batch(hr_uncond_sched),
                                 sigmas=hr_sigmas,
@@ -809,6 +838,7 @@ class SDXLPipelineManager:
                                 h_lat=samples.shape[2],
                                 w_lat=samples.shape[3],
                                 cfg_scale=p.cfg_scale,
+                                cfg_rescale=p.cfg_rescale,
                                 pad_cond_uncond=self.opts.pad_cond_uncond,
                                 use_cudagraph=self._eff_cudagraph(b_size, samples.shape[2], samples.shape[3]),
                                 use_triton=self._eff_triton(),
@@ -875,6 +905,7 @@ class SDXLPipelineManager:
                             sampler_name=spec.name,
                             scheduler_label=sched_label,
                             cfg_scale=p.cfg_scale,
+                            cfg_rescale=p.cfg_rescale,
                             seed=s_val,
                             width=p.width,
                             height=p.height,
@@ -1175,6 +1206,7 @@ class SDXLPipelineManager:
                     latent_keep_mask = (1.0 - repaint_arr)[None, None, :, :]
 
                 spec = get_sampler_spec(p.sampler_name)
+                active_sched = self._active_schedule()
                 discard_penult = spec.discard_next_to_last_sigma or self.opts.always_discard_next_to_last_sigma
                 sigma_sched, sched_label, prompt_total_steps = build_partial_sigmas(
                     p.steps,
@@ -1182,7 +1214,7 @@ class SDXLPipelineManager:
                     fix_steps=self.opts.img2img_fix_steps,
                     scheduler_name=p.scheduler,
                     default_scheduler_for_sampler=spec.default_scheduler,
-                    schedule=self.schedule,
+                    schedule=active_sched,
                     discard_next_to_last_sigma=discard_penult,
                 )
                 eff_steps = max(0, len(sigma_sched) - 1)
@@ -1260,7 +1292,7 @@ class SDXLPipelineManager:
 
                         traj = PreparedTrajectoryDenoiser(
                             runner=self.runner,
-                            schedule=self.schedule,
+                            schedule=active_sched,
                             cond_sched=[
                                 (
                                     es,
@@ -1290,6 +1322,7 @@ class SDXLPipelineManager:
                             h_lat=h_lat,
                             w_lat=w_lat,
                             cfg_scale=p.cfg_scale,
+                            cfg_rescale=p.cfg_rescale,
                             pad_cond_uncond=self.opts.pad_cond_uncond,
                             use_cudagraph=self._eff_cudagraph(b_size, h_lat, w_lat),
                             use_triton=self._eff_triton(),
@@ -1365,6 +1398,7 @@ class SDXLPipelineManager:
                             sampler_name=spec.name,
                             scheduler_label=sched_label,
                             cfg_scale=p.cfg_scale,
+                            cfg_rescale=p.cfg_rescale,
                             seed=s_val,
                             width=out_w,
                             height=out_h,

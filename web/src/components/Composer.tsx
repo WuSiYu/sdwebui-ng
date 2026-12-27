@@ -533,7 +533,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   </select>
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <div className="flex justify-between mb-1 text-gray-500">
                     <span>Steps</span>
@@ -544,7 +544,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <input
                     type="range"
                     min={1}
-                    max={120}
+                    max={Math.max(50, state.steps)}
                     value={state.steps}
                     onChange={(e) => onChange({ steps: Number(e.target.value) })}
                     className="agy-range w-full"
@@ -560,10 +560,27 @@ export const Composer: React.FC<ComposerProps> = ({
                   <input
                     type="range"
                     min={1}
-                    max={25}
+                    max={Math.max(15, state.cfg_scale)}
                     step={0.5}
                     value={state.cfg_scale}
                     onChange={(e) => onChange({ cfg_scale: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>{t("CFG 防过曝", "CFG Rescale")}</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+                      {(state.cfg_rescale ?? 0).toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={state.cfg_rescale ?? 0}
+                    onChange={(e) => onChange({ cfg_rescale: Number(e.target.value) })}
                     className="agy-range w-full"
                   />
                 </div>
@@ -577,7 +594,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <input
                     type="range"
                     min={1}
-                    max={12}
+                    max={Math.max(4, state.clip_skip)}
                     value={state.clip_skip}
                     onChange={(e) => onChange({ clip_skip: Number(e.target.value) })}
                     className="agy-range w-full"
@@ -692,7 +709,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   )}
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-gray-500 mb-1">{t("放大算法", "Upscaler")}</label>
                   <select
@@ -750,6 +767,20 @@ export const Composer: React.FC<ComposerProps> = ({
                     step={0.01}
                     value={t2i.denoising_strength}
                     onChange={(e) => onChange({ denoising_strength: Number(e.target.value) })}
+                    className="agy-range w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between mb-1 text-gray-500">
+                    <span>{t("二阶段步数 (0=同主)", "Hires steps")}</span>
+                    <span className="font-mono font-semibold">{t2i.hr_second_pass_steps}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(40, t2i.hr_second_pass_steps)}
+                    value={t2i.hr_second_pass_steps}
+                    onChange={(e) => onChange({ hr_second_pass_steps: Number(e.target.value) })}
                     className="agy-range w-full"
                   />
                 </div>

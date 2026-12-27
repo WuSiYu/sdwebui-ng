@@ -16,6 +16,8 @@ export interface EngineStatus {
   vae: string;
   vae_shorthash: string;
   loaded: boolean;
+  prediction_type?: string;
+  detected_prediction_type?: string;
   preset_id: string;
   rng_preset_id?: string;
   engine_flags: string[];
@@ -103,6 +105,7 @@ export interface Txt2ImgState {
   sampler_name: string;
   scheduler: string;
   cfg_scale: number;
+  cfg_rescale: number;
   seed: number;
   subseed: number;
   subseed_strength: number;
@@ -142,6 +145,7 @@ export interface Img2ImgState {
   sampler_name: string;
   scheduler: string;
   cfg_scale: number;
+  cfg_rescale: number;
   denoising_strength: number;
   seed: number;
   subseed: number;

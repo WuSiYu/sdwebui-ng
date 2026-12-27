@@ -485,11 +485,15 @@ def _fused_cfg_denoised_kernel(
     eps_ptr,
     x_ptr,
     cout_ptr,
+    cskip_ptr,
     cfg_ptr,
     delta_ptr,
     out_ptr,
+    cond_out_ptr,
     numel_single,
     MODE: tl.constexpr,  # 0: standard B=2, 1: B=2 + write delta, 2: B=1 reuse delta
+    HAS_CSKIP: tl.constexpr,
+    WRITE_COND: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -497,6 +501,7 @@ def _fused_cfg_denoised_kernel(
     mask = offs < numel_single
 
     c_out = tl.load(cout_ptr).to(tl.float32)
+    c_skip = tl.load(cskip_ptr).to(tl.float32) if HAS_CSKIP else 1.0
     cfg = tl.load(cfg_ptr).to(tl.float32)
     x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     cond = tl.load(eps_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -511,8 +516,12 @@ def _fused_cfg_denoised_kernel(
             tl.store(delta_ptr + offs, delta.to(delta_ptr.dtype.element_ty), mask=mask)
         eps = uncond + cfg * delta
 
-    denoised = x + eps * c_out
+    x_base = x * c_skip
+    denoised = x_base + eps * c_out
     tl.store(out_ptr + offs, denoised.to(out_ptr.dtype.element_ty), mask=mask)
+    if WRITE_COND:
+        cond_den = x_base + cond * c_out
+        tl.store(cond_out_ptr + offs, cond_den.to(cond_out_ptr.dtype.element_ty), mask=mask)
 
 
 def fused_cfg_denoised(
@@ -523,38 +532,68 @@ def fused_cfg_denoised(
     out_buf: torch.Tensor | None = None,
     delta_buf: torch.Tensor | None = None,
     mode: int = 0,
+    c_skip: torch.Tensor | None = None,
+    cfg_rescale_tensor: torch.Tensor | None = None,
+    cond_out_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fuses CFG combination + EpsScaling denoised = x + eps * c_out in one pass."""
+    """
+    Fuses CFG combination + `eps` / `v_pred` scaling `denoised = x * c_skip + eps * c_out` in one pass,
+    plus optional CUDAGraph-safe `RescaleCFG` (`cond_out_buf` + `cfg_rescale_tensor`).
+    """
     if out_buf is None:
         out_buf = torch.empty_like(x)
     if delta_buf is None:
         delta_buf = out_buf
+    want_rescale = cfg_rescale_tensor is not None
+    if want_rescale and cond_out_buf is None:
+        cond_out_buf = torch.empty_like(out_buf)
+
     if not HAS_TRITON or not x.is_cuda or not get_hardware_profile().supports_triton_ops:
         cfg = cfg_scale_tensor.float()
+        cs = c_skip.float() if c_skip is not None else 1.0
+        co = c_out.float()
         if mode == 2:
-            eps = eps_out.float() + (cfg - 1.0) * delta_buf.float()
+            cond_f = eps_out.float()
+            eps = cond_f + (cfg - 1.0) * delta_buf.float()
         else:
-            cond, uncond = eps_out.float().chunk(2, dim=0)
-            delta = cond - uncond
+            cond_f, uncond_f = eps_out.float().chunk(2, dim=0)
+            delta = cond_f - uncond_f
             if mode == 1:
                 delta_buf.copy_(delta.to(delta_buf.dtype))
-            eps = uncond + cfg * delta
-        out_buf.copy_((x.float() + eps * c_out.float()).to(out_buf.dtype))
+            eps = uncond_f + cfg * delta
+        x_base = x.float() * cs
+        den_f = x_base + eps * co
+        if want_rescale and cfg_rescale_tensor is not None:
+            cond_den = x_base + cond_f * co
+            ro_pos = cond_den.std(dim=(1, 2, 3), keepdim=True)
+            ro_cfg = den_f.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-8)
+            mult = cfg_rescale_tensor.float()
+            den_f = den_f * (mult * (ro_pos / ro_cfg) + (1.0 - mult))
+        out_buf.copy_(den_f.to(out_buf.dtype))
         return out_buf
+
     numel = x.numel()
     block = 1024
     _fused_cfg_denoised_kernel[(triton.cdiv(numel, block),)](
         eps_out,
         x,
         c_out,
+        c_skip if c_skip is not None else c_out,
         cfg_scale_tensor,
         delta_buf,
         out_buf,
+        cond_out_buf if cond_out_buf is not None else out_buf,
         numel,
         MODE=mode,
+        HAS_CSKIP=(c_skip is not None),
+        WRITE_COND=(want_rescale and cond_out_buf is not None),
         BLOCK=block,
         num_warps=4,
     )
+    if want_rescale and cfg_rescale_tensor is not None and cond_out_buf is not None:
+        ro_pos = cond_out_buf.std(dim=(1, 2, 3), keepdim=True)
+        ro_cfg = out_buf.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-8)
+        out_buf.mul_(cfg_rescale_tensor * (ro_pos / ro_cfg) + (1.0 - cfg_rescale_tensor))
     return out_buf
 
 

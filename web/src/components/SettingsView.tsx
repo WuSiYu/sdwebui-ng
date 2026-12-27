@@ -731,7 +731,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, st
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+          <div>
+            <label className="block text-gray-500 mb-1">
+              {t("模型预测类型 (v-pred)", "Model Prediction Type")}
+            </label>
+            <select
+              value={draft.model_prediction_type || "auto"}
+              onChange={(e) => applyImmediatePatch({ model_prediction_type: e.target.value }, "rng")}
+              className="w-full h-9 px-3 rounded-xl bg-white dark:bg-[#191d27] border border-[#e5e7ed] dark:border-white/10 outline-none"
+            >
+              <option value="auto">
+                {t(
+                  `自动识别 (${
+                    status?.detected_prediction_type === "v_pred_ztsnr"
+                      ? "当前: v-pred+ZTSNR"
+                      : status?.detected_prediction_type === "v_pred"
+                      ? "当前: v-pred"
+                      : "当前: ε-pred"
+                  })`,
+                  `Auto-detect (${
+                    status?.detected_prediction_type === "v_pred_ztsnr"
+                      ? "Now: v-pred+ZTSNR"
+                      : status?.detected_prediction_type === "v_pred"
+                      ? "Now: v-pred"
+                      : "Now: ε-pred"
+                  })`
+                )}
+              </option>
+              <option value="eps">{t("强制 ε-pred (常规 SDXL / Illustrious 1.x)", "Force ε-pred (Standard SDXL)")}</option>
+              <option value="v_pred_ztsnr">
+                {t("强制 v-pred + ZTSNR (Illustrious 2.0 / NoobAI)", "Force v-pred + ZTSNR")}
+              </option>
+              <option value="v_pred">{t("强制 v-pred (无 ZTSNR)", "Force v-pred (No ZTSNR)")}</option>
+            </select>
+          </div>
           <div>
             <label className="block text-gray-500 mb-1">
               {t("随机数源 (RNG Source)", "RNG Source")}

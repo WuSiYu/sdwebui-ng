@@ -116,6 +116,12 @@ function matchChoice(val: unknown, choices?: string[]): string | undefined {
     "swinir 4x v2": "SwinIR_4x.v2",
     "swin2sr": "SwinIR_4x.v2",
     "swinir 4x": "SwinIR_4x",
+    "ays": "Align Your Steps",
+    "align_your_steps": "Align Your Steps",
+    "gits": "GITS",
+    "unipc": "UniPC",
+    "uni_pc": "UniPC",
+    "uni_pc_bh2": "UniPC",
   };
   const aliased = aliasMap[low];
   if (aliased && choices.includes(aliased)) return aliased;
@@ -143,6 +149,8 @@ export function applyParsedToTxt2Img(
   if (sched) next.scheduler = sched;
   else if (samp && !("Schedule type" in d)) next.scheduler = "Automatic";
   if (typeof d["CFG scale"] === "number") next.cfg_scale = d["CFG scale"];
+  if (typeof d["CFG rescale"] === "number") next.cfg_rescale = d["CFG rescale"];
+  else if ("Steps" in d) next.cfg_rescale = 0;
   if (includeSeed && typeof d.Seed === "number") next.seed = d.Seed;
   if (typeof d["Size-1"] === "number") next.width = d["Size-1"];
   if (typeof d["Size-2"] === "number") next.height = d["Size-2"];
@@ -202,6 +210,8 @@ export function applyParsedToImg2Img(
   const sched = matchChoice(d["Schedule type"], boot?.schedulers);
   if (sched) next.scheduler = sched;
   if (typeof d["CFG scale"] === "number") next.cfg_scale = d["CFG scale"];
+  if (typeof d["CFG rescale"] === "number") next.cfg_rescale = d["CFG rescale"];
+  else if ("Steps" in d) next.cfg_rescale = 0;
   if (typeof d["Denoising strength"] === "number") next.denoising_strength = d["Denoising strength"];
   if (includeSeed && typeof d.Seed === "number") next.seed = d.Seed;
   if (!preserveSize) {

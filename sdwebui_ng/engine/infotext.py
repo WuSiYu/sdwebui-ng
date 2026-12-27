@@ -16,6 +16,7 @@ _CORE_PARAM_KEYS = {
     "Sampler",
     "Schedule type",
     "CFG scale",
+    "CFG rescale",
     "Seed",
     "Size",
     "Model",
@@ -150,7 +151,7 @@ def parse_generation_parameters(x: str) -> dict[str, Any]:
                 res[k] = int(float(v))
             except ValueError:
                 res[k] = v
-        elif k in ("CFG scale", "Denoising strength", "Hires upscale", "Variation seed strength", "Eta"):
+        elif k in ("CFG scale", "CFG rescale", "Denoising strength", "Hires upscale", "Variation seed strength", "Eta"):
             try:
                 res[k] = float(v)
             except ValueError:
@@ -212,6 +213,7 @@ def format_infotext(
     model_name: str,
     model_hash: str,
     clip_skip: int = 2,
+    cfg_rescale: float = 0.0,
     denoising_strength: float | None = None,
     enable_hr: bool = False,
     hr_scale: float | None = None,
@@ -235,11 +237,17 @@ def format_infotext(
         ("Sampler", sampler_name),
         ("Schedule type", scheduler_label),
         ("CFG scale", fmt_num(cfg_scale)),
-        ("Seed", int(seed)),
-        ("Size", f"{int(width)}x{int(height)}"),
-        ("Model hash", model_hash),
-        ("Model", model_name),
     ]
+    if cfg_rescale and float(cfg_rescale) > 1e-4:
+        params.append(("CFG rescale", f"{float(cfg_rescale):g}"))
+    params.extend(
+        [
+            ("Seed", int(seed)),
+            ("Size", f"{int(width)}x{int(height)}"),
+            ("Model hash", model_hash),
+            ("Model", model_name),
+        ]
+    )
     if vae_hash and vae_name and vae_name != "None":
         params.append(("VAE hash", vae_hash))
         params.append(("VAE", vae_name))

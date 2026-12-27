@@ -18,6 +18,8 @@ from sdwebui_ng.engine.schedulers import (
     build_sigmas,
     karras_equiv_sigma_start,
 )
+from sdwebui_ng.kernels.triton_ops import fused_cfg_denoised
+from sdwebui_ng.models.loader import detect_checkpoint_prediction_type
 
 
 def test_gits_and_all_schedulers_monotonic() -> None:
@@ -172,9 +174,90 @@ def test_low_step_cache_adaptation_and_infotext_aliases() -> None:
     assert p_alias["Schedule type"] == "Align Your Steps"
 
 
+def test_v_pred_ztsnr_and_cfg_rescale() -> None:
+    # 1. Checkpoint prediction-type auto-detection
+    assert detect_checkpoint_prediction_type(["model.diffusion_model.out.2.weight"], None, "illustriousXL10_v10") == "eps"
+    assert detect_checkpoint_prediction_type(["v_pred", "ztsnr"], None, "illustriousXL20_v20") == "v_pred_ztsnr"
+    assert detect_checkpoint_prediction_type(["v_pred"], None, "custom_sdxl_v") == "v_pred"
+    assert (
+        detect_checkpoint_prediction_type([], {"modelspec.prediction_type": "v_prediction"}, "IllustriousXL_v20")
+        == "v_pred_ztsnr"
+    )
+    assert detect_checkpoint_prediction_type([], None, "noobaiXL_vpred10") == "v_pred_ztsnr"
+
+    # 2. ZTSNR DiscreteEpsSchedule & `v_pred` scalings (`c_skip, c_out, c_in`)
+    z_sched = DiscreteEpsSchedule(device="cpu", prediction_type="v_pred", ztsnr=True)
+    assert z_sched.prediction_type == "v_pred" and z_sched.ztsnr is True
+    assert abs(z_sched.sigma_min - 0.0291675) < 1e-4
+    assert 4500.0 < z_sched.sigma_max < 4530.0
+
+    s_val = torch.tensor([2.0], dtype=torch.float32)
+    c_skip, c_out, c_in = z_sched.get_full_scalings(s_val)
+    assert abs(float(c_skip.item()) - 0.2) < 1e-6  # 1 / (2^2 + 1) = 0.2
+    assert abs(float(c_out.item()) - (-2.0 / (5.0**0.5))) < 1e-6
+    assert abs(float(c_in.item()) - (1.0 / (5.0**0.5))) < 1e-6
+
+    # All schedulers under ZTSNR must start at ~4518.8 on full range, stay strictly monotonic,
+    # and NOT waste half of Karras steps above sigma=50!
+    for name in ("Karras", "Normal", "SGM Uniform", "Align Your Steps", "GITS", "Beta"):
+        z_sigs, _ = build_sigmas(20, name, "Karras", z_sched)
+        assert float(z_sigs[0].item()) > 4500.0, f"{name} z_sigs[0]={z_sigs[0]}"
+        assert float(z_sigs[2].item()) < 60.0, f"{name} wasted steps in pure noise: {z_sigs[:6]}"
+        assert torch.all((z_sigs[:-1] - z_sigs[1:]) > 0)
+
+        hr_z, _, _ = build_partial_sigmas(12, 0.7, True, name, "Karras", z_sched)
+        assert 2.5 < float(hr_z[0].item()) < 8.0, f"{name} ZTSNR Hires start out of range: {hr_z[0]}"
+
+    # 3. `fused_cfg_denoised` v-pred `c_skip` & ComfyUI-identical `CFG Rescale` parity (CPU & CUDA Triton)
+    torch.manual_seed(7)
+    x = torch.randn(2, 4, 16, 16)
+    v_out = torch.randn(4, 4, 16, 16)
+    cond_v, uncond_v = v_out.chunk(2, dim=0)
+    cfg_t = torch.tensor([6.5], dtype=torch.float32)
+    resc_t = torch.tensor([0.7], dtype=torch.float32)
+
+    v_cfg = uncond_v + 6.5 * (cond_v - uncond_v)
+    x_pos = x * c_skip + cond_v * c_out
+    x_cfg = x * c_skip + v_cfg * c_out
+    ro_pos = x_pos.std(dim=(1, 2, 3), keepdim=True)
+    ro_cfg = x_cfg.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-8)
+    expected = 0.7 * (x_cfg * (ro_pos / ro_cfg)) + 0.3 * x_cfg
+
+    delta_cpu = torch.zeros_like(x)
+    got_cpu = fused_cfg_denoised(
+        v_out, x, c_out, cfg_t, delta_buf=delta_cpu, mode=1, c_skip=c_skip, cfg_rescale_tensor=resc_t
+    )
+    assert float((got_cpu - expected).abs().max().item()) < 1e-5
+    # Verify B=1 Late-CFG (`mode=2`) with `c_skip` + `CFG Rescale` gives the exact same result!
+    got_cpu_b1 = fused_cfg_denoised(
+        cond_v, x, c_out, cfg_t, delta_buf=delta_cpu, mode=2, c_skip=c_skip, cfg_rescale_tensor=resc_t
+    )
+    assert float((got_cpu_b1 - expected).abs().max().item()) < 1e-5
+
+    # 4. Infotext `CFG rescale` formatting & parsing
+    info_str = format_infotext(
+        prompt="1girl",
+        negative_prompt="bad",
+        steps=20,
+        sampler_name="DPM++ 2M",
+        scheduler_label="Normal",
+        cfg_scale=6.0,
+        cfg_rescale=0.65,
+        seed=99,
+        width=1024,
+        height=1536,
+        model_name="illustriousXL20_vpred",
+        model_hash="abcdef1234",
+    )
+    assert "CFG rescale: 0.65" in info_str
+    parsed_info = parse_generation_parameters(info_str)
+    assert abs(parsed_info["CFG rescale"] - 0.65) < 1e-6
+
+
 if __name__ == "__main__":
     test_gits_and_all_schedulers_monotonic()
     test_partial_sigmas_classic_parity_and_nonuniform_sigma_match()
     test_unipc_bh2_accuracy_and_edge_cases()
     test_low_step_cache_adaptation_and_infotext_aliases()
-    print("All GITS, Sigma-Matched Hires, UniPC-bh2, and Low-Step Cache tests PASSED!")
+    test_v_pred_ztsnr_and_cfg_rescale()
+    print("All GITS, Sigma-Matched Hires, UniPC-bh2, v-pred/ZTSNR, and CFG Rescale tests PASSED!")

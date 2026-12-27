@@ -97,7 +97,7 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
           <input
             type="range"
             min={1}
-            max={150}
+            max={Math.max(50, state.steps)}
             value={state.steps}
             onChange={(e) => onChange({ steps: Number(e.target.value) })}
             className="agy-range w-full"
@@ -115,7 +115,7 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
             <input
               type="range"
               min={1}
-              max={30}
+              max={Math.max(15, state.cfg_scale)}
               step={0.5}
               value={state.cfg_scale}
               onChange={(e) => onChange({ cfg_scale: Number(e.target.value) })}
@@ -132,12 +132,32 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
             <input
               type="range"
               min={1}
-              max={12}
+              max={Math.max(4, state.clip_skip)}
               value={state.clip_skip}
               onChange={(e) => onChange({ clip_skip: Number(e.target.value) })}
               className="agy-range w-full"
             />
           </div>
+        </div>
+
+        <div>
+          <div className="flex justify-between mb-1">
+            <span className="text-gray-500 dark:text-gray-400">
+              {t("CFG 防过曝 (Rescale)", "CFG Rescale")}
+            </span>
+            <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+              {(state.cfg_rescale ?? 0).toFixed(2)}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={state.cfg_rescale ?? 0}
+            onChange={(e) => onChange({ cfg_rescale: Number(e.target.value) })}
+            className="agy-range w-full"
+          />
         </div>
 
         {mode === "img2img" && (
@@ -607,7 +627,7 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
                 <input
                   type="range"
                   min={0}
-                  max={120}
+                  max={Math.max(40, t2i.hr_second_pass_steps)}
                   value={t2i.hr_second_pass_steps}
                   onChange={(e) => onChange({ hr_second_pass_steps: Number(e.target.value) })}
                   className="agy-range w-full"
