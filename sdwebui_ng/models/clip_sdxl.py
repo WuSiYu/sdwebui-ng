@@ -450,13 +450,20 @@ class SDXLDualConditioner(nn.Module):
         empty_g = self._empty_chunk(is_openclip=True)
 
         # Collect unique uncached 77-token chunks across the entire batch * num_chunks!
+        use_triton_flag = bool(use_triton and device.type == "cuda")
         missing_l: dict[tuple[Any, ...], PromptChunk] = {}
         keys_l: list[list[tuple[Any, ...]]] = []
         for c_idx in range(num_chunks):
             row_keys = []
             for b_idx in range(batch_size):
                 ch = chunks_l_batch[b_idx][c_idx] if c_idx < len(chunks_l_batch[b_idx]) else empty_l
-                key = (tuple(ch.tokens), tuple(round(m, 6) for m in ch.multipliers), clip_skip if sdxl_clip_l_skip else -1, emphasis_mode)
+                key = (
+                    tuple(ch.tokens),
+                    tuple(round(m, 6) for m in ch.multipliers),
+                    clip_skip if sdxl_clip_l_skip else -1,
+                    emphasis_mode,
+                    use_triton_flag,
+                )
                 row_keys.append(key)
                 if key not in self._chunk_cache_l and key not in missing_l:
                     missing_l[key] = ch
@@ -468,7 +475,12 @@ class SDXLDualConditioner(nn.Module):
             row_keys = []
             for b_idx in range(batch_size):
                 ch = chunks_g_batch[b_idx][c_idx] if c_idx < len(chunks_g_batch[b_idx]) else empty_g
-                key = (tuple(ch.tokens), tuple(round(m, 6) for m in ch.multipliers), emphasis_mode)
+                key = (
+                    tuple(ch.tokens),
+                    tuple(round(m, 6) for m in ch.multipliers),
+                    emphasis_mode,
+                    use_triton_flag,
+                )
                 row_keys.append(key)
                 if key not in self._chunk_cache_g and key not in missing_g:
                     missing_g[key] = ch

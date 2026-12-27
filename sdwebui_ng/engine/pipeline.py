@@ -1145,6 +1145,8 @@ class SDXLPipelineManager:
                     vae_input_pil.size,
                     bundle.vae_name,
                     str(bundle.vae.encoder.conv_in.weight.dtype),
+                    self._eff_triton(),
+                    bool(self.opts.enable_tiled_vae),
                 )
                 if enc_cache_key in self._vae_encode_cache:
                     self._vae_encode_cache.move_to_end(enc_cache_key)
