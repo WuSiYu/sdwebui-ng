@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable
 
+import numpy as np
 from scipy import integrate
 import torch
 import torchsde
@@ -56,7 +58,7 @@ SAMPLER_SPECS: list[SamplerSpec] = [
         discard_next_to_last_sigma=True,
         uses_ensd=True,
     ),
-    SamplerSpec("UniPC", ("unipc",)),
+    SamplerSpec("UniPC", ("unipc", "uni_pc", "uni_pc_bh2")),
     SamplerSpec("DDIM", ("ddim",), default_scheduler="DDIM"),
 ]
 
@@ -389,40 +391,133 @@ def run_sampler_loop(
             x = x + sum(c * d_item for c, d_item in zip(coeffs, reversed(ds)))
         return x
 
-    # UniPC (Predictor-Corrector BH1 3rd-order multistep ODE solver)
-    model_outputs: list[torch.Tensor] = []
-    lambdas: list[torch.Tensor] = []
+    # UniPC (Unified Predictor-Corrector `bh2` 3rd-order multistep ODE solver with implicit `UniC` corrector)
+    def _solve_unipc_bh_coeffs(
+        lam_hist: list[float],
+        lam_target: float,
+        ord_k: int,
+        want_pred: bool,
+        want_corr: bool,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, float, float]:
+        lam_0 = lam_hist[-1]
+        h_step = lam_target - lam_0
+        if abs(h_step) < 1e-6:
+            return None, np.array([0.5], dtype=np.float64), 0.0, 0.0
+        hh = -h_step  # predict_x0 = True
+        h_phi_1 = math.expm1(hh)
+        b_h = h_phi_1  # bh2: B(h) = expm1(-h)
+
+        rks: list[float] = []
+        for idx in range(1, ord_k):
+            rks.append((lam_hist[-(idx + 1)] - lam_0) / h_step)
+        rks.append(1.0)
+        rks_np = np.asarray(rks, dtype=np.float64)
+
+        r_rows = []
+        b_vals = []
+        h_phi_k = h_phi_1 / hh - 1.0
+        fact = 1.0
+        for idx in range(1, ord_k + 1):
+            r_rows.append(np.power(rks_np, idx - 1))
+            b_vals.append(h_phi_k * fact / b_h)
+            fact *= idx + 1
+            h_phi_k = h_phi_k / hh - 1.0 / fact
+
+        r_mat = np.stack(r_rows, axis=0)
+        b_vec = np.asarray(b_vals, dtype=np.float64)
+
+        rhos_p: np.ndarray | None = None
+        if want_pred and ord_k >= 2:
+            if ord_k == 2:
+                rhos_p = np.array([0.5], dtype=np.float64)
+            else:
+                try:
+                    rhos_p = np.linalg.solve(r_mat[:-1, :-1], b_vec[:-1])
+                except np.linalg.LinAlgError:
+                    rhos_p = np.array([0.5], dtype=np.float64)
+
+        rhos_c: np.ndarray | None = None
+        if want_corr:
+            if ord_k == 1:
+                rhos_c = np.array([0.5], dtype=np.float64)
+            else:
+                try:
+                    rhos_c = np.linalg.solve(r_mat, b_vec)
+                except np.linalg.LinAlgError:
+                    rhos_c = np.zeros(ord_k, dtype=np.float64)
+                    rhos_c[-1] = 0.5
+
+        return rhos_p, rhos_c, h_phi_1, b_h
+
+    max_order = 3
+    model_prev_list: list[torch.Tensor] = []
+    lam_prev_list: list[float] = []
+    x_prev_corr: torch.Tensor = x
+    prev_step_order: int = 1
+
     for i in range(n_steps):
         denoised = eval_model(x, sig[i], i)
         if callback is not None:
             callback(i, n_steps, denoised)
+
+        lam_curr = float(-sig[i].double().log().item())
+
+        # 1. Implicit `UniC` Corrector on transition `i-1 -> i` using newly evaluated `denoised` (0 extra NFE!)
+        if i >= 1 and sig[i + 1] > 0:
+            corr_order = prev_step_order
+            _, rhos_c, h_phi_1_c, b_h_c = _solve_unipc_bh_coeffs(
+                lam_prev_list,
+                lam_curr,
+                ord_k=corr_order,
+                want_pred=False,
+                want_corr=True,
+            )
+            if rhos_c is not None and abs(b_h_c) > 0.0:
+                m_0 = model_prev_list[-1]
+                h_prev = lam_curr - lam_prev_list[-1]
+                x_base = (sig[i] / sig[i - 1]) * x_prev_corr - float(h_phi_1_c) * m_0
+                corr_res = torch.zeros_like(x_base)
+                for k_idx in range(1, min(corr_order, len(rhos_c))):
+                    rk = (lam_prev_list[-(k_idx + 1)] - lam_prev_list[-1]) / h_prev
+                    d1_k = (model_prev_list[-(k_idx + 1)] - m_0) / float(rk)
+                    corr_res = corr_res + float(rhos_c[k_idx - 1]) * d1_k
+                corr_res = corr_res + float(rhos_c[-1]) * (denoised - m_0)
+                x = x_base - float(b_h_c) * corr_res
+
         if sig[i + 1] == 0:
             x = denoised
             break
-        lam_s = -sig[i].log()
-        lam_t = -sig[i + 1].log()
-        h = lam_t - lam_s
-        model_outputs.append(denoised)
-        lambdas.append(lam_s)
-        if len(model_outputs) == 1 or i == n_steps - 1:
-            x = (sig[i + 1] / sig[i]) * x - (-h).expm1() * denoised
-        elif len(model_outputs) == 2:
-            r1 = (lambdas[-2] - lam_s) / h
-            d1 = (model_outputs[-2] - denoised) / r1
-            phi1 = (-h).expm1()
-            phi2 = phi1 / (-h) + 1.0
-            x = (sig[i + 1] / sig[i]) * x - phi1 * denoised - (-h) * phi2 * d1
+
+        x_prev_corr = x
+        model_prev_list.append(denoised)
+        lam_prev_list.append(lam_curr)
+        if len(model_prev_list) > max_order:
+            model_prev_list.pop(0)
+            lam_prev_list.pop(0)
+
+        # 2. Explicit `UniP` Predictor for transition `i -> i+1` (`lower_order_final=True`)
+        step_order = max(1, min(max_order, len(model_prev_list), n_steps - i))
+        prev_step_order = step_order
+
+        lam_next = float(-sig[i + 1].double().log().item())
+        rhos_p, _, h_phi_1_p, b_h_p = _solve_unipc_bh_coeffs(
+            lam_prev_list,
+            lam_next,
+            ord_k=step_order,
+            want_pred=True,
+            want_corr=False,
+        )
+        m_0 = model_prev_list[-1]
+        x_base_next = (sig[i + 1] / sig[i]) * x_prev_corr - float(h_phi_1_p) * m_0
+        if step_order == 1 or rhos_p is None or abs(b_h_p) == 0.0:
+            x = x_base_next
         else:
-            r1 = (lambdas[-2] - lam_s) / h
-            r2 = (lambdas[-3] - lam_s) / h
-            d1_0 = (model_outputs[-2] - denoised) / r1
-            d1_1 = (model_outputs[-3] - denoised) / r2
-            # 2nd/3rd order Adams-DPM multistep update
-            phi1 = (-h).expm1()
-            hh = -h
-            b1 = (phi1 / hh + 1.0)
-            x = (sig[i + 1] / sig[i]) * x - phi1 * denoised - hh * b1 * d1_0
-            if len(model_outputs) > 3:
-                model_outputs.pop(0)
-                lambdas.pop(0)
+            h_curr = lam_next - lam_curr
+            pred_res = torch.zeros_like(x_base_next)
+            for k_idx in range(1, min(step_order, len(rhos_p) + 1)):
+                rk = (lam_prev_list[-(k_idx + 1)] - lam_curr) / h_curr
+                d1_k = (model_prev_list[-(k_idx + 1)] - m_0) / float(rk)
+                pred_res = pred_res + float(rhos_p[k_idx - 1]) * d1_k
+            x = x_base_next - float(b_h_p) * pred_res
+
     return x

@@ -158,15 +158,43 @@ def parse_generation_parameters(x: str) -> dict[str, Any]:
         else:
             res[k] = v
 
-    # Compatibility with legacy A1111 images where scheduler was suffixed on Sampler e.g. "DPM++ 2M Karras"
+    # Compatibility with legacy A1111 / Civitai / ComfyUI sampler & scheduler aliases
     if "Sampler" in res:
-        sampler = str(res["Sampler"])
+        sampler = str(res["Sampler"]).strip()
         if "Schedule type" not in res:
-            for sched_suffix in ("Karras", "Exponential", "Polyexponential", "SGM Uniform", "Uniform"):
+            for sched_suffix in (
+                "Align Your Steps",
+                "SGM Uniform",
+                "KL Optimal",
+                "Polyexponential",
+                "Exponential",
+                "Karras",
+                "Uniform",
+                "GITS",
+                "Beta",
+            ):
                 if sampler.endswith(" " + sched_suffix):
-                    res["Sampler"] = sampler[: -(len(sched_suffix) + 1)].strip()
+                    sampler = sampler[: -(len(sched_suffix) + 1)].strip()
+                    res["Sampler"] = sampler
                     res["Schedule type"] = sched_suffix
                     break
+        if sampler.lower() in ("unipc", "uni_pc", "uni_pc_bh2"):
+            res["Sampler"] = "UniPC"
+
+    if "Schedule type" in res:
+        st_low = str(res["Schedule type"]).strip().lower()
+        sched_aliases = {
+            "ays": "Align Your Steps",
+            "align_your_steps": "Align Your Steps",
+            "alignyoursteps": "Align Your Steps",
+            "gits": "GITS",
+            "sgm_uniform": "SGM Uniform",
+            "sgmuniform": "SGM Uniform",
+            "kl_optimal": "KL Optimal",
+            "beta": "Beta",
+        }
+        if st_low in sched_aliases:
+            res["Schedule type"] = sched_aliases[st_low]
 
     return res
 

@@ -31,7 +31,7 @@ from sdwebui_ng.engine.infotext import format_infotext, save_image_fast_with_png
 from sdwebui_ng.engine.prompt_parser import get_prompt_schedules, parse_prompt_attention, strip_prompt_comments
 from sdwebui_ng.engine.rng import ImageRNG, resolve_seed
 from sdwebui_ng.engine.samplers import get_sampler_spec, run_sampler_loop, setup_img2img_steps
-from sdwebui_ng.engine.schedulers import DiscreteEpsSchedule, build_sigmas
+from sdwebui_ng.engine.schedulers import DiscreteEpsSchedule, build_partial_sigmas, build_sigmas
 from sdwebui_ng.kernels import fused_vae_to_uint8_rgb
 from sdwebui_ng.models import (
     FastLatentPreviewer,
@@ -532,23 +532,18 @@ class SDXLPipelineManager:
 
                 hr_steps_req = (p.hr_second_pass_steps or p.steps) if p.enable_hr else 0
                 if p.enable_hr:
-                    # Exact A1111 `sample_hr_pass` passes explicit `steps = self.hr_second_pass_steps or self.steps`
-                    # into `setup_img2img_steps(p, steps)` where `if opts.img2img_fix_steps or steps is not None:`
-                    # is ALWAYS True — so Hires.fix always scales full_steps = int(req / ds) and runs exact req steps!
-                    hr_full_steps, hr_t_enc = setup_img2img_steps(
-                        hr_steps_req, p.denoising_strength, fix_steps=True
+                    # Classic schedulers keep exact A1111 `setup_img2img_steps(fix_steps=True)` slicing;
+                    # non-uniform `Align Your Steps` / `GITS` / `Beta` anchor `hr_sigmas[0]` to Karras-equivalent
+                    # `sigma_start(ds)` and redistribute all `hr_steps_req` steps across `[sigma_start, sigma_min]`.
+                    hr_sigmas, _, _ = build_partial_sigmas(
+                        hr_steps_req,
+                        p.denoising_strength,
+                        fix_steps=True,
+                        scheduler_name=p.scheduler,
+                        default_scheduler_for_sampler=spec.default_scheduler,
+                        schedule=self.schedule,
+                        discard_next_to_last_sigma=discard_penult,
                     )
-                    if hr_full_steps <= 0 or hr_t_enc < 0:
-                        hr_sigmas = torch.empty(0)
-                    else:
-                        hr_sigmas_all, _ = build_sigmas(
-                            hr_full_steps,
-                            p.scheduler,
-                            spec.default_scheduler,
-                            self.schedule,
-                            discard_next_to_last_sigma=discard_penult,
-                        )
-                        hr_sigmas = hr_sigmas_all[hr_full_steps - hr_t_enc - 1 :]
                     total_steps_per_iter = p.steps + max(0, len(hr_sigmas) - 1)
                 else:
                     hr_sigmas = torch.empty(0)
@@ -1181,19 +1176,15 @@ class SDXLPipelineManager:
 
                 spec = get_sampler_spec(p.sampler_name)
                 discard_penult = spec.discard_next_to_last_sigma or self.opts.always_discard_next_to_last_sigma
-                full_steps, t_enc = setup_img2img_steps(p.steps, p.denoising_strength, fix_steps=self.opts.img2img_fix_steps)
-                if full_steps <= 0 or p.denoising_strength <= 0:
-                    sched_label = p.scheduler if p.scheduler != "Automatic" else (spec.default_scheduler or "Uniform")
-                    sigma_sched = torch.empty(0)
-                else:
-                    sigmas_all, sched_label = build_sigmas(
-                        full_steps,
-                        p.scheduler,
-                        spec.default_scheduler,
-                        self.schedule,
-                        discard_next_to_last_sigma=discard_penult,
-                    )
-                    sigma_sched = sigmas_all[full_steps - t_enc - 1 :]
+                sigma_sched, sched_label, prompt_total_steps = build_partial_sigmas(
+                    p.steps,
+                    p.denoising_strength,
+                    fix_steps=self.opts.img2img_fix_steps,
+                    scheduler_name=p.scheduler,
+                    default_scheduler_for_sampler=spec.default_scheduler,
+                    schedule=self.schedule,
+                    discard_next_to_last_sigma=discard_penult,
+                )
                 eff_steps = max(0, len(sigma_sched) - 1)
 
                 n_iter = max(1, int(p.batch_count))
@@ -1203,8 +1194,12 @@ class SDXLPipelineManager:
                 base_seed = resolve_seed(p.seed)
                 base_subseed = resolve_seed(p.subseed) if p.subseed_strength != 0 else -1
 
-                cond_sched = self._encode_scheduled_conditionings(clean_prompt, full_steps, w_px, h_px, clip_skip, False)
-                uncond_sched = self._encode_scheduled_conditionings(p.negative_prompt, full_steps, w_px, h_px, clip_skip, True)
+                cond_sched = self._encode_scheduled_conditionings(
+                    clean_prompt, max(1, prompt_total_steps), w_px, h_px, clip_skip, False
+                )
+                uncond_sched = self._encode_scheduled_conditionings(
+                    p.negative_prompt, max(1, prompt_total_steps), w_px, h_px, clip_skip, True
+                )
                 self._maybe_offload_conditioner_to_cpu()
 
                 all_images: list[Image.Image] = []

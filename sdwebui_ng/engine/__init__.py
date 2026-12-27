@@ -20,7 +20,7 @@ from .pipeline import (
 from .prompt_parser import get_prompt_schedules, parse_prompt_attention, strip_prompt_comments
 from .rng import ImageRNG, PhiloxGenerator, resolve_seed
 from .samplers import SAMPLER_SPECS, get_sampler_spec, run_sampler_loop, setup_img2img_steps
-from .schedulers import SCHEDULER_NAMES, DiscreteEpsSchedule, build_sigmas
+from .schedulers import SCHEDULER_NAMES, DiscreteEpsSchedule, build_partial_sigmas, build_sigmas
 
 __all__ = [
     "CUDAGraphUNetRunner",
@@ -36,6 +36,7 @@ __all__ = [
     "SDXLPipelineManager",
     "StreamedImageEntry",
     "Txt2ImgParams",
+    "build_partial_sigmas",
     "build_sigmas",
     "format_infotext",
     "get_pipeline",

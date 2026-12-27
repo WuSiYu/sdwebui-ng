@@ -306,6 +306,7 @@ def _build_trajectory_step_kinds(
     if n < 8 or (not enable_late_cfg and not enable_deepcache):
         return kinds
 
+    is_low_step = n <= 16
     is_aggressive_dc = enable_deepcache and float(deepcache_end_ratio) >= 0.80
     polish_tail = 1 if (n < 12 or is_aggressive_dc) else 2
     active_limit = max(1, n - polish_tail)
@@ -313,9 +314,12 @@ def _build_trajectory_step_kinds(
     dc_s = n
     dc_e = n
     if enable_deepcache:
-        dc_int = max(2, int(deepcache_interval))
-        dc_s = max(1, int(round(n * float(deepcache_start_ratio))))
-        dc_e = min(active_limit, int(round(n * float(deepcache_end_ratio))))
+        # At <=16 steps (e.g. 12-15 step AYS/GITS), each step spans ~2x larger delta-sigma, so clamp to 1:1 reuse!
+        dc_int = 2 if is_low_step else max(2, int(deepcache_interval))
+        eff_dc_start = max(float(deepcache_start_ratio), 0.42) if is_low_step else float(deepcache_start_ratio)
+        eff_dc_end = min(float(deepcache_end_ratio), 0.72) if is_low_step else float(deepcache_end_ratio)
+        dc_s = max(1, int(round(n * eff_dc_start)))
+        dc_e = min(active_limit, int(round(n * eff_dc_end)))
         if dc_e > dc_s + 1:
             for s in range(dc_s, dc_e):
                 if (s - dc_s) % dc_int != 0:
@@ -324,13 +328,14 @@ def _build_trajectory_step_kinds(
             dc_s, dc_e = n, n
 
     if enable_late_cfg:
-        if pre_dc_cfg_reuse and enable_deepcache and 8 <= dc_s < n:
+        if pre_dc_cfg_reuse and enable_deepcache and 8 <= dc_s < n and not is_low_step:
             if dc_s - 3 >= 4:
                 for s in (dc_s - 2, dc_s - 1):
                     if kinds[s] == "full":
                         kinds[s] = "single_cond"
 
-        cfg_start = dc_e if (enable_deepcache and dc_s < n) else max(1, int(round(n * float(late_cfg_start_ratio))))
+        eff_cfg_ratio = max(float(late_cfg_start_ratio), 0.54) if is_low_step else float(late_cfg_start_ratio)
+        cfg_start = dc_e if (enable_deepcache and dc_s < n) else max(1, int(round(n * eff_cfg_ratio)))
         for s in range(cfg_start, active_limit):
             if kinds[s] == "full" and (s - cfg_start) % 3 != 0:
                 kinds[s] = "single_cond"

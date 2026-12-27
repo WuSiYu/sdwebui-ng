@@ -88,11 +88,70 @@ SCHEDULER_NAMES = [
     "SGM Uniform",
     "KL Optimal",
     "Align Your Steps",
+    "GITS",
     "Simple",
     "Normal",
     "DDIM",
     "Beta",
 ]
+
+_AYS_SDXL_BASE: list[float] = [14.615, 6.315, 3.771, 2.181, 1.342, 0.862, 0.555, 0.380, 0.234, 0.113, 0.029]
+
+# Precomputed GITS (Geometry-Inspired Time Scheduling, Chen et al. NeurIPS 2024) DP lookup table (coeff = 1.20)
+_GITS_120_TABLE: dict[int, list[float]] = {
+    2: [14.61464119, 0.02916753],
+    3: [14.61464119, 0.803307, 0.02916753],
+    4: [14.61464119, 1.56271636, 0.52423614, 0.02916753],
+    5: [14.61464119, 2.36326075, 0.92192322, 0.36617002, 0.02916753],
+    6: [14.61464119, 2.84484982, 1.24153244, 0.59516323, 0.25053367, 0.02916753],
+    7: [14.61464119, 5.85520077, 2.05039096, 0.95350921, 0.45573691, 0.17026083, 0.02916753],
+    8: [14.61464119, 5.85520077, 2.45070267, 1.24153244, 0.64427125, 0.29807833, 0.09824532, 0.02916753],
+    9: [14.61464119, 5.85520077, 2.45070267, 1.36964464, 0.803307, 0.45573691, 0.25053367, 0.09824532, 0.02916753],
+    10: [14.61464119, 6.77309084, 3.07277966, 1.84880662, 1.12534678, 0.72133851, 0.43325692, 0.22545385, 0.09824532, 0.02916753],
+    11: [14.61464119, 6.77309084, 3.07277966, 1.91321158, 1.24153244, 0.803307, 0.52423614, 0.34370604, 0.19894916, 0.09824532, 0.02916753],
+    12: [14.61464119, 7.49001646, 4.86714602, 2.95596409, 1.91321158, 1.24153244, 0.803307, 0.52423614, 0.34370604, 0.19894916, 0.09824532, 0.02916753],
+    13: [14.61464119, 7.49001646, 4.86714602, 3.07277966, 2.05039096, 1.36964464, 0.95350921, 0.69515091, 0.4783645, 0.32104823, 0.19894916, 0.09824532, 0.02916753],
+    14: [14.61464119, 7.49001646, 4.86714602, 3.07277966, 2.12350607, 1.51179266, 1.08895338, 0.803307, 0.59516323, 0.43325692, 0.29807833, 0.19894916, 0.09824532, 0.02916753],
+    15: [14.61464119, 7.49001646, 4.86714602, 3.07277966, 2.12350607, 1.51179266, 1.08895338, 0.803307, 0.59516323, 0.45573691, 0.34370604, 0.25053367, 0.17026083, 0.09824532, 0.02916753],
+    16: [14.61464119, 7.49001646, 4.86714602, 3.07277966, 2.19988537, 1.61558151, 1.24153244, 0.95350921, 0.74807048, 0.59516323, 0.45573691, 0.34370604, 0.25053367, 0.17026083, 0.09824532, 0.02916753],
+    17: [14.61464119, 7.49001646, 4.86714602, 3.1956799, 2.45070267, 1.78698075, 1.32549286, 1.01931262, 0.803307, 0.64427125, 0.50118381, 0.38853383, 0.29807833, 0.22545385, 0.17026083, 0.09824532, 0.02916753],
+    18: [14.61464119, 7.49001646, 4.86714602, 3.1956799, 2.45070267, 1.78698075, 1.32549286, 1.01931262, 0.803307, 0.64427125, 0.52423614, 0.41087446, 0.32104823, 0.25053367, 0.19894916, 0.13792117, 0.09824532, 0.02916753],
+    19: [14.61464119, 7.49001646, 4.86714602, 3.1956799, 2.45070267, 1.84880662, 1.41535246, 1.12534678, 0.89115214, 0.72133851, 0.59516323, 0.4783645, 0.38853383, 0.32104823, 0.25053367, 0.19894916, 0.13792117, 0.09824532, 0.02916753],
+    20: [14.61464119, 7.49001646, 4.86714602, 3.1956799, 2.45070267, 1.84880662, 1.41535246, 1.12534678, 0.89115214, 0.72133851, 0.59516323, 0.50118381, 0.41087446, 0.34370604, 0.27464288, 0.22545385, 0.17026083, 0.13792117, 0.09824532, 0.02916753],
+    21: [14.61464119, 7.49001646, 4.86714602, 3.1956799, 2.45070267, 1.84880662, 1.41535246, 1.12534678, 0.89115214, 0.72133851, 0.59516323, 0.50118381, 0.41087446, 0.34370604, 0.29807833, 0.25053367, 0.19894916, 0.17026083, 0.13792117, 0.09824532, 0.02916753],
+}
+
+
+def _loglinear_interp(base_sigmas: list[float], n: int) -> list[float]:
+    if n <= 1:
+        return [float(base_sigmas[0])]
+    xs = np.linspace(0.0, 1.0, len(base_sigmas))
+    ys = np.log(np.asarray(base_sigmas, dtype=np.float64)[::-1])
+    interp = np.exp(np.interp(np.linspace(0.0, 1.0, n), xs, ys))[::-1].copy()
+    return [float(v) for v in interp]
+
+
+def _subcurve_from_sigma_start(master_sigmas_desc: list[float], sigma_start: float, n: int) -> torch.Tensor:
+    """Preserves the step-density CDF of `master_sigmas_desc` inside `[sigma_start, sigma_min]`."""
+    if n <= 1:
+        return torch.tensor([float(sigma_start), 0.0], dtype=torch.float32)
+    arr = np.asarray(master_sigmas_desc, dtype=np.float64)
+    log_asc = np.log(arr[::-1])
+    u_asc = np.linspace(1.0, 0.0, len(arr))
+    u_start = float(np.interp(math.log(max(sigma_start, float(arr[-1]))), log_asc, u_asc))
+    u_start = min(max(u_start, 0.0), 0.98)
+    u_query = np.linspace(u_start, 1.0, n)
+    log_out = np.interp(u_query, np.linspace(0.0, 1.0, len(arr)), np.log(arr))
+    sigs = [float(v) for v in np.exp(log_out)] + [0.0]
+    return torch.tensor(sigs, dtype=torch.float32)
+
+
+def karras_equiv_sigma_start(ds: float, sigma_min: float, sigma_max: float, rho: float = 7.0) -> float:
+    """Continuous Karras-equivalent starting sigma for `denoising_strength = ds` (e.g. 0.8 -> 6.082)."""
+    ramp = 1.0 - min(max(float(ds), 0.0), 0.999)
+    min_inv = sigma_min ** (1.0 / rho)
+    max_inv = sigma_max ** (1.0 / rho)
+    return float((max_inv + ramp * (min_inv - max_inv)) ** rho)
 
 
 def append_zero(x: torch.Tensor) -> torch.Tensor:
@@ -161,16 +220,21 @@ def build_sigmas(
         sigmas = torch.tan(idx / n * a_min + (1.0 - idx / n) * a_max)
         label = "KL Optimal"
     elif key in ("align_your_steps", "align your steps", "ays"):
-        base = [14.615, 6.315, 3.771, 2.181, 1.342, 0.862, 0.555, 0.380, 0.234, 0.113, 0.029]
-        if n != len(base):
-            xs = np.linspace(0, 1, len(base))
-            ys = np.log(base[::-1])
-            interp = np.exp(np.interp(np.linspace(0, 1, n), xs, ys))[::-1].copy()
-            sigs = list(interp) + [0.0]
+        if n != len(_AYS_SDXL_BASE):
+            sigs = _loglinear_interp(_AYS_SDXL_BASE, n) + [0.0]
         else:
-            sigs = base + [0.0]
+            sigs = list(_AYS_SDXL_BASE) + [0.0]
         sigmas = torch.tensor(sigs, dtype=torch.float32)
         label = "Align Your Steps"
+    elif key == "gits":
+        if n <= 1:
+            sigs = [float(_GITS_120_TABLE[2][0]), 0.0]
+        elif n in _GITS_120_TABLE:
+            sigs = list(_GITS_120_TABLE[n]) + [0.0]
+        else:
+            sigs = _loglinear_interp(_GITS_120_TABLE[21], n) + [0.0]
+        sigmas = torch.tensor(sigs, dtype=torch.float32)
+        label = "GITS"
     elif key == "simple":
         ss = len(schedule.sigmas) / n
         sigs = [float(schedule.sigmas[-(1 + int(x * ss))].item()) for x in range(n)] + [0.0]
@@ -207,3 +271,88 @@ def build_sigmas(
         sigmas = torch.cat([sigmas[:-2], sigmas[-1:]])
 
     return sigmas.cpu(), label
+
+
+def build_partial_sigmas(
+    steps: int,
+    denoising_strength: float,
+    fix_steps: bool,
+    scheduler_name: str,
+    default_scheduler_for_sampler: str | None,
+    schedule: DiscreteEpsSchedule,
+    discard_next_to_last_sigma: bool = False,
+    beta_alpha: float = 0.6,
+    beta_beta: float = 0.6,
+) -> tuple[torch.Tensor, str, int]:
+    """
+    Constructs Hires.fix (`fix_steps=True`) and img2img (`fix_steps=opts.img2img_fix_steps`) sigma schedules:
+    - Classic schedulers (`Karras`, `Uniform`, `Exponential`, etc.): exact A1111 `setup_img2img_steps` index-slicing.
+    - Strongly non-uniform schedulers (`Align Your Steps`, `GITS`, `Beta`): anchors `sigmas[0]` to the
+      Karras-equivalent physical noise level `sigma_start(ds)` and redistributes all `eff_steps` across
+      `[sigma_start, sigma_min]` so `Denoising strength` preserves consistent strength without wasting knots.
+    Returns `(sigmas_cpu_fp32, resolved_scheduler_label, prompt_schedule_total_steps)`.
+    """
+    ds_raw = float(denoising_strength)
+    resolved = scheduler_name or "Automatic"
+    if resolved.lower() == "automatic":
+        resolved = default_scheduler_for_sampler or "Uniform"
+    key = resolved.lower().strip()
+
+    if ds_raw <= 0.0 or steps <= 0:
+        _, lbl = build_sigmas(max(1, steps), scheduler_name, default_scheduler_for_sampler, schedule)
+        return torch.empty(0, dtype=torch.float32), lbl, 0
+
+    ds = min(max(ds_raw, 0.0), 0.999)
+    if fix_steps:
+        full_steps = int(steps / ds) if ds > 0 else 0
+        t_enc = steps - 1
+        eff_steps = steps
+    else:
+        full_steps = steps
+        t_enc = int(ds * steps)
+        eff_steps = t_enc
+
+    if full_steps <= 0 or t_enc < 0 or eff_steps <= 0:
+        _, lbl = build_sigmas(max(1, steps), scheduler_name, default_scheduler_for_sampler, schedule)
+        return torch.empty(0, dtype=torch.float32), lbl, 0
+
+    is_nonuniform_opt = key in ("align_your_steps", "align your steps", "ays", "gits", "beta")
+    if not is_nonuniform_opt or ds_raw >= 0.999:
+        sigmas_all, lbl = build_sigmas(
+            full_steps,
+            scheduler_name,
+            default_scheduler_for_sampler,
+            schedule,
+            discard_next_to_last_sigma=discard_next_to_last_sigma,
+            beta_alpha=beta_alpha,
+            beta_beta=beta_beta,
+        )
+        sliced = sigmas_all[full_steps - t_enc - 1 :]
+        return sliced.cpu(), lbl, full_steps
+
+    s_min, s_max = schedule.sigma_min, schedule.sigma_max
+    sigma_start = karras_equiv_sigma_start(ds, s_min, s_max, rho=7.0)
+    n = eff_steps + (1 if discard_next_to_last_sigma else 0)
+
+    if key in ("align_your_steps", "align your steps", "ays"):
+        sigmas = _subcurve_from_sigma_start(_AYS_SDXL_BASE, sigma_start, n)
+        lbl = "Align Your Steps"
+    elif key == "gits":
+        sigmas = _subcurve_from_sigma_start(_GITS_120_TABLE[21], sigma_start, n)
+        lbl = "GITS"
+    else:
+        # Beta redistributed over `[t(sigma_start), t(sigma_min)]`
+        if n <= 1:
+            sigmas = torch.tensor([float(sigma_start), 0.0], dtype=torch.float32)
+        else:
+            curve = [stats.beta.ppf(x, beta_alpha, beta_beta) for x in np.linspace(1.0, 0.0, n)]
+            start_t = schedule.sigma_to_t(torch.tensor(sigma_start, dtype=torch.float32)).item()
+            end_t = schedule.sigma_to_t(torch.tensor(s_min, dtype=torch.float32)).item()
+            sigs = [schedule.t_to_sigma(torch.tensor(end_t + x * (start_t - end_t))).item() for x in curve] + [0.0]
+            sigmas = torch.tensor(sigs, dtype=torch.float32)
+        lbl = "Beta"
+
+    if discard_next_to_last_sigma and len(sigmas) >= 3:
+        sigmas = torch.cat([sigmas[:-2], sigmas[-1:]])
+
+    return sigmas.cpu(), lbl, max(1, len(sigmas) - 1)
