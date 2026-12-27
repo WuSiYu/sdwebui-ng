@@ -19,7 +19,7 @@ from PIL import Image
 from pydantic import BaseModel
 import torch
 
-from sdwebui_ng.config import WORKSPACE_ROOT
+from sdwebui_ng.config import WORKSPACE_ROOT, detect_engine_preset_id
 from sdwebui_ng.hardware import get_hardware_profile
 from sdwebui_ng.engine import (
     Img2ImgParams,
@@ -81,43 +81,7 @@ def _build_preset_specs(hw=None) -> list[dict[str, str]]:
     ]
 
 
-def _detect_preset_id(opts, hw=None) -> str:
-    """Strict 8-field signature check across all 5 unified tiers; manual deviations map to `'custom'`."""
-    hw = hw or get_hardware_profile()
-    fm = str(opts.fp8_linear_mode)
-    dm = str(opts.deepcache_mode)
-    base_on = (
-        bool(opts.use_triton_kernels)
-        and bool(opts.use_cudagraph)
-        and bool(opts.use_vae_cudagraph)
-        and bool(opts.use_l2_persistence)
-    )
-    base_off = (
-        not bool(opts.use_triton_kernels)
-        and not bool(opts.use_cudagraph)
-        and not bool(opts.use_vae_cudagraph)
-        and not bool(opts.use_l2_persistence)
-    )
-    attn = str(opts.attention_backend)
-    lcfg = bool(opts.enable_late_cfg_cache)
-
-    if base_off and attn == "cudnn_sdpa" and not lcfg and fm == "off" and dm == "off":
-        return "slow"
-    if not base_on:
-        return "custom"
-    if attn == "cudnn_sdpa" and not lcfg and fm == "off" and dm == "off":
-        return "fast"
-
-    if attn == "sage_int8" and lcfg:
-        want_hr_fm = "hires_only" if hw.supports_fp8_linear else "off"
-        want_full_fm = "full" if hw.supports_fp8_linear else "off"
-        if fm == want_hr_fm and dm == "off":
-            return "fast_plus"
-        if fm == want_hr_fm and dm == "balanced":
-            return "turbo"
-        if fm == want_full_fm and dm == "aggressive":
-            return "turbo_plus"
-    return "custom"
+_detect_preset_id = detect_engine_preset_id
 
 
 def _detect_rng_preset_id(opts) -> str:

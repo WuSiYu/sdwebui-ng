@@ -24,7 +24,7 @@ from scipy.ndimage import gaussian_filter
 import torch
 from tqdm import tqdm
 
-from sdwebui_ng.config import EngineOptions, GLOBAL_OPTS
+from sdwebui_ng.config import EngineOptions, GLOBAL_OPTS, format_engine_version_tag
 from sdwebui_ng.hardware import get_hardware_profile
 from sdwebui_ng.engine.cudagraph_runner import CUDAGraphUNetRunner, PreparedTrajectoryDenoiser
 from sdwebui_ng.engine.infotext import format_infotext, save_image_fast_with_pnginfo
@@ -243,6 +243,9 @@ class SDXLPipelineManager:
 
     def _eff_dc_mode(self) -> str:
         return self.opts.deepcache_mode if self.opts.deepcache_mode in ("balanced", "aggressive") else "off"
+
+    def _version_tag(self) -> str:
+        return format_engine_version_tag(self.opts, self.hw)
 
     def _eff_attn_backend(self) -> str:
         if self.opts.attention_backend == "sage_int8" and not self.hw.supports_sage_int8:
@@ -895,6 +898,7 @@ class SDXLPipelineManager:
                             vae_hash=bundle.vae_shorthash,
                             lora_hashes=lora_hashes,
                             rng_source=eff_rng_src,
+                            version=self._version_tag(),
                         )
                         for s_val in iter_seeds
                     ]
@@ -1378,6 +1382,7 @@ class SDXLPipelineManager:
                             vae_hash=bundle.vae_shorthash,
                             lora_hashes=lora_hashes,
                             rng_source=eff_rng_src,
+                            version=self._version_tag(),
                         )
                         for s_val in iter_seeds
                     ]

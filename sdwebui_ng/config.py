@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 
+from sdwebui_ng import __version__
+from sdwebui_ng.hardware import get_hardware_profile
+
+
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 LEGACY_WEBUI_ROOT = Path(os.environ.get("SDWEBUI_LEGACY_ROOT", os.path.expanduser("~/stable-diffusion-webui")))
 
@@ -133,6 +137,62 @@ class EngineOptions:
             except Exception:
                 pass
         return opts
+
+
+PRESET_DISPLAY_TAGS: dict[str, str] = {
+    "fast": "Fast",
+    "fast_plus": "Fast+",
+    "turbo": "Turbo",
+    "turbo_plus": "Turbo+",
+    "slow": "Slow",
+    "custom": "Custom",
+}
+
+
+def detect_engine_preset_id(opts: EngineOptions, hw=None) -> str:
+    """Strict 8-field signature check across all 5 unified tiers; manual deviations map to `'custom'`."""
+    hw = hw or get_hardware_profile()
+    fm = str(opts.fp8_linear_mode)
+    dm = str(opts.deepcache_mode)
+    base_on = (
+        bool(opts.use_triton_kernels)
+        and bool(opts.use_cudagraph)
+        and bool(opts.use_vae_cudagraph)
+        and bool(opts.use_l2_persistence)
+    )
+    base_off = (
+        not bool(opts.use_triton_kernels)
+        and not bool(opts.use_cudagraph)
+        and not bool(opts.use_vae_cudagraph)
+        and not bool(opts.use_l2_persistence)
+    )
+    attn = str(opts.attention_backend)
+    lcfg = bool(opts.enable_late_cfg_cache)
+
+    if base_off and attn == "cudnn_sdpa" and not lcfg and fm == "off" and dm == "off":
+        return "slow"
+    if not base_on:
+        return "custom"
+    if attn == "cudnn_sdpa" and not lcfg and fm == "off" and dm == "off":
+        return "fast"
+
+    if attn == "sage_int8" and lcfg:
+        want_hr_fm = "hires_only" if hw.supports_fp8_linear else "off"
+        want_full_fm = "full" if hw.supports_fp8_linear else "off"
+        if fm == want_hr_fm and dm == "off":
+            return "fast_plus"
+        if fm == want_hr_fm and dm == "balanced":
+            return "turbo"
+        if fm == want_full_fm and dm == "aggressive":
+            return "turbo_plus"
+    return "custom"
+
+
+def format_engine_version_tag(opts: EngineOptions, hw=None) -> str:
+    """Formats PNG `Version` metadata string including active acceleration tier, e.g. `sdwebui-ng-v0.2.0 (Fast+)`."""
+    pid = detect_engine_preset_id(opts, hw)
+    tag = PRESET_DISPLAY_TAGS.get(pid, "Custom")
+    return f"sdwebui-ng-v{__version__} ({tag})"
 
 
 GLOBAL_OPTS = EngineOptions.load()
