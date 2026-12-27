@@ -13,9 +13,9 @@ export function getEnginePresetLabel(presetId: string, serverLabel?: string): st
     case "fast_plus":
       return "+ INT8 & Hires MXFP8, Fast+";
     case "turbo":
-      return "+ DeepCache (1:1), Turbo";
+      return "+ Mid DeepCache, Turbo";
     case "turbo_plus":
-      return "Full MXFP8 + DC 1:2, Turbo+";
+      return "Full MXFP8 + Max DC, Turbo+";
     case "slow":
       return "Eager, Slow";
     default:
@@ -62,61 +62,61 @@ export function getEnginePresetDescription(
         const tagEn = isMxfp8 ? "1×32 hardware MXFP8" : "hardware FP8";
         return compact
           ? t(
-              `零跳步精出主力 · INT8 注意力 + 尾步复用 + 仅 Hires 启用 ${isMxfp8 ? "MXFP8" : "FP8"}`,
-              `Zero-skip flagship · INT8 attention, LateCFG & Hires ${isMxfp8 ? "MXFP8" : "FP8"}`
+              `零跳步精出主力 · INT8 注意力 + 穿插引导复用 + 仅 Hires 启用 ${isMxfp8 ? "MXFP8" : "FP8"}`,
+              `Zero-skip flagship · INT8 attention, interleaved LateCFG & Hires ${isMxfp8 ? "MXFP8" : "FP8"}`
             )
           : t(
-              `零跳步精出主力 · 常规尺寸与起稿阶段保持 FP16 锁定构图，Hires 放大与大图精修启用 ${tag}（全程不跳步），画质与一致性最高`,
-              `Zero-skip flagship · Keeps base pass in FP16 to lock composition while running Hires/high-res refinement on ${tagEn} with INT8 attention & LateCFG`
+              `零跳步精出主力 · 常规尺寸与起稿保持 FP16 锁构图，Hires 放大启用 ${tag}，配合穿插 Late-CFG 与末步真 CFG 收尾，全程不跳步，细节锐度与一致性最高`,
+              `Zero-skip flagship · Keeps base pass in FP16 to lock composition, running Hires on ${tagEn} with interleaved Late-CFG & true final-step CFG polish for full sharpness`
             );
       }
       if (!hasSageInt8) {
         return compact
-          ? t("零跳步高吞吐 · 融合算子与 68% 尾步引导复用", "Zero-skip high throughput · Fused ops & LateCFG reuse")
+          ? t("零跳步高吞吐 · 融合算子与穿插引导复用 + 末步真 CFG", "Zero-skip high throughput · Fused ops & interleaved LateCFG")
           : t(
-              "零跳步高吞吐 · 在全精度融合算子基础上叠加 68% 尾步引导差值复用，全程不跳步，肉眼几乎无损",
-              "Zero-skip high throughput · Adds LateCFG 68% tail delta reuse on top of fused kernels with near-identical quality"
+              "零跳步高吞吐 · 在全精度融合算子基础上叠加中后段穿插引导复用与末步完整 CFG 收尾，全程不跳步，细节锐度无损",
+              "Zero-skip high throughput · Adds interleaved Late-CFG reuse with true final-step CFG polish on top of fused kernels"
             );
       }
       return compact
         ? t(
-            "零跳步精出主力 · INT8 注意力与 68% 尾步引导复用，大图高吞吐",
-            "Zero-skip flagship · INT8 attention & LateCFG 68% tail reuse"
+            "零跳步精出主力 · INT8 注意力与穿插引导复用 + 末步真 CFG",
+            "Zero-skip flagship · INT8 attention & interleaved LateCFG"
           )
         : t(
-            "零跳步精出主力 · 启用 INT8 注意力与 68% 尾步引导复用，全程不跳步，高分辨率提速明显且画质高度一致",
-            "Zero-skip flagship · Enables INT8 attention and LateCFG 68% tail delta reuse with zero skipped steps and high fidelity"
+            "零跳步精出主力 · 启用 INT8 注意力与中后段穿插引导复用（末 2 步完整 CFG 收尾），全程不跳步，高分辨率提速明显且细节锐度无损",
+            "Zero-skip flagship · Enables INT8 attention and interleaved Late-CFG with true final-step CFG polish for lossless detail sharpness"
           );
     case "turbo":
       return compact
         ? t(
-            "稳构图日常快出 · 起稿保 FP16 + 定型后 1:1 隔步特征缓存",
-            "Composition-locked fast tier · FP16 base framing + 1:1 DeepCache"
+            "稳构图日常快出 · 起稿保 FP16 + 中段成对特征缓存 + 末步真 CFG",
+            "Composition-locked fast tier · FP16 framing + mid DeepCache + true tail CFG"
           )
         : t(
-            "稳构图日常快出 · 起稿阶段保持 FP16 锁住大构图（切回 Fast+ 不大变样），构图定型后启用保守 1:1 隔步深层特征缓存，兼顾高速与高还原",
-            "Composition-locked fast tier · Keeps base pass in FP16 so composition aligns with Fast+, adding conservative 1:1 post-framing DeepCache for fast daily use"
+            "稳构图日常快出 · 起稿阶段保持 FP16 锁住大构图，采样中段启用防锯齿成对深层特征缓存，最后 2 步恢复完整双分支 CFG 收尾，兼顾高速、稳构图与锐利细节",
+            "Composition-locked fast tier · Keeps base pass in FP16, applies coherent mid-window DeepCache pairs, and finishes with true dual-branch CFG polish for crisp details"
           );
     case "turbo_plus":
       if (!supportsFp8) {
         return compact
           ? t(
-              "极限批量抽卡 · 启用 1:2 激进特征缓存（1算2跳）换取最高吞吐",
-              "Max-speed batch draft · Aggressive 1:2 DeepCache for seed exploration"
+              "极限批量抽卡 · 宽区间 1:2 特征缓存（1算2跳）换取最高吞吐",
+              "Max-speed batch draft · Wide-window 1:2 DeepCache for seed exploration"
             )
           : t(
-              "极限批量抽卡 · 启用激进 1:2 深层特征缓存（1 步全算 + 2 步复用）与尾步引导复用，牺牲少量细纹换取最高吞吐，适合批量探构图与刷 Seed",
-              "Max-speed batch draft · Combines aggressive 1:2 DeepCache (1 full + 2 cached steps) with LateCFG reuse for maximum batch exploration throughput"
+              "极限批量抽卡 · 启用宽区间 1:2 深层特征缓存（1 步全算 + 2 步复用）与穿插引导复用，适合大批量探构图与刷 Seed",
+              "Max-speed batch draft · Combines wide-window 1:2 DeepCache (1 full + 2 cached steps) with Late-CFG reuse for maximum batch exploration throughput"
             );
       }
       return compact
         ? t(
-            `极限批量抽卡 · 全程${isMxfp8 ? " 1×32 MXFP8" : "硬件 FP8"} + 1:2 特征缓存（1算2跳）`,
-            `Max-speed batch draft · Full ${isMxfp8 ? "1×32 MXFP8" : "FP8"} & 1:2 DeepCache`
+            `极限批量抽卡 · 全程${isMxfp8 ? " 1×32 MXFP8" : "硬件 FP8"} + 宽区间 1:2 特征缓存`,
+            `Max-speed batch draft · Full ${isMxfp8 ? "1×32 MXFP8" : "FP8"} & wide 1:2 DeepCache`
           )
         : t(
-            `极限批量抽卡 · 全程启用${isMxfp8 ? " 1×32 硬件 MXFP8" : "硬件 FP8"} 线性层并叠加激进 1:2 特征缓存（1 步全算 + 2 步复用），适合大批量快速探构图与刷 Seed`,
-            `Max-speed batch draft · Runs full-trajectory ${isMxfp8 ? "1×32 hardware MXFP8" : "hardware FP8"} linears with aggressive 1:2 DeepCache (1 full + 2 cached steps), ideal for batch seed exploration`
+            `极限批量抽卡 · 全程启用${isMxfp8 ? " 1×32 硬件 MXFP8" : "硬件 FP8"} 线性层并叠加宽区间 1:2 特征缓存（末步真 CFG 收尾），适合大批量快速探构图与刷 Seed`,
+            `Max-speed batch draft · Runs full-trajectory ${isMxfp8 ? "1×32 hardware MXFP8" : "hardware FP8"} linears with wide-window 1:2 DeepCache, ideal for batch seed exploration`
           );
     case "slow":
       return compact
@@ -183,7 +183,7 @@ export function getEnginePresetPatch(presetId: string, supportsFp8 = true): Reco
       use_l2_persistence: true,
       attention_backend: "sage_int8",
       enable_late_cfg_cache: true,
-      late_cfg_start_ratio: 0.68,
+      late_cfg_start_ratio: 0.44,
       fp8_linear_mode: supportsFp8 ? "hires_only" : "off",
       deepcache_mode: "off",
     };
@@ -196,7 +196,7 @@ export function getEnginePresetPatch(presetId: string, supportsFp8 = true): Reco
       use_l2_persistence: true,
       attention_backend: "sage_int8",
       enable_late_cfg_cache: true,
-      late_cfg_start_ratio: 0.68,
+      late_cfg_start_ratio: 0.44,
       fp8_linear_mode: supportsFp8 ? "hires_only" : "off",
       deepcache_mode: "balanced",
     };
@@ -209,7 +209,7 @@ export function getEnginePresetPatch(presetId: string, supportsFp8 = true): Reco
       use_l2_persistence: true,
       attention_backend: "sage_int8",
       enable_late_cfg_cache: true,
-      late_cfg_start_ratio: 0.68,
+      late_cfg_start_ratio: 0.44,
       fp8_linear_mode: supportsFp8 ? "full" : "off",
       deepcache_mode: "aggressive",
     };
@@ -447,10 +447,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, st
     },
     {
       key: "enable_late_cfg_cache",
-      title: t("Late-CFG 缓存", "Late-CFG Tail Delta Cache"),
+      title: t("Late-CFG 穿插引导缓存", "Interleaved Late-CFG Cache"),
       desc: t(
-        "采样后段（68% 步以后，Karras 噪声 σ < 0.45）构图与引导方向已高度稳定，直接复用上一步正负向引导差值以省去一半分支计算；中幅提速（实测对基准几乎零损）。",
-        "Reuses the previous CFG guidance delta during the final ~32% low-noise steps (Karras σ < 0.45) to skip the unconditional branch; medium speedup (near-zero fidelity loss)."
+        "采样中后段按“1 步全算刷新 + 2 步单分支复用”穿插复用正负向引导差值（差值最多间隔 2 步），并在最后收尾步恢复完整双分支 CFG 雕琢发丝与边缘微细节；中幅提速且锐度无损。",
+        "Interleaves '1 full refresh + 2 single-branch reuse' steps in mid-to-late sampling (keeping guidance delta <=2 steps fresh) and restores full dual-branch CFG on final polish steps; medium speedup with full detail sharpness."
       ),
     },
   ];
@@ -588,16 +588,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ options, presets, st
             >
               <option value="off">{t("关闭 (零跳步)", "Off (Zero Skipped Steps)")}</option>
               <option value="balanced">
-                {t("保守 1:1 (1算1跳 · 稳构图)", "Balanced 1:1 (1 Full : 1 Skip)")}
+                {t("保守中段 (成对复用 · 稳构图保锐度)", "Balanced Mid-Window (Stable Framing & Crisp Detail)")}
               </option>
               <option value="aggressive">
-                {t("激进 1:2 (1算2跳 · 极限抽卡)", "Aggressive 1:2 (1 Full : 2 Skips)")}
+                {t("激进宽窗 (长区间复用 · 极限抽卡)", "Aggressive Wide-Window (Max Speed Batch Draft)")}
               </option>
             </select>
             <p className="text-[11px] text-gray-400 dark:text-gray-500 leading-relaxed">
               {t(
-                "构图定型后跳过 UNet 深层高通道模块并复用深层语义特征，仅重算浅层高频纹理。“保守 1:1”中后段隔步复用，大幅提速且画质接近全算；“激进 1:2”每算 1 步连续复用 2 步，适合批量刷图探 Seed。",
-                "Reuses deep UNet semantic features while recomputing shallow layers after framing settles. 'Balanced 1:1' alternates skips for near-lossless high speed; 'Aggressive 1:2' reuses 2 steps per full step for maximum batch exploration throughput."
+                "构图定型后成对跳过 UNet 深层模块（消除二阶采样奇偶锯齿），仅重算原分辨率浅层卷积并保留尾步完整重算收尾。“保守中段”大幅提速且构图与锐度接近全算；“激进宽窗”拉长复用区间，适合大批量探构图刷 Seed。",
+                "Skips deep UNet blocks in coherent pairs (avoiding multistep solver sawtooth) while running full-res shallow convs and full tail polish. 'Balanced Mid-Window' preserves framing and sharpness; 'Aggressive Wide-Window' maximizes batch exploration speed."
               )}
             </p>
           </div>

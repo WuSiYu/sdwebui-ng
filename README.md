@@ -128,9 +128,9 @@ docker run --gpus all -p 7860:7860 \
 Switch unified presets at runtime from the left sidebar or Settings without restarting (hardware-specific features such as `1×32 MXFP8`, `FP8`, `SageAttention INT8`, and L2 pinning adapt automatically to your GPU architecture):
 
 - **`Triton + CUDAGraph, Fast` (Default)**: Full-precision zero-approximation execution (`cuDNN/SDPA` + custom Triton fused kernels + shared-pool `CUDAGraph` + L2 cache persistence where supported).
-- **`+ INT8 & Hires MXFP8, Fast+`** *(shown as `+ INT8 & Hires FP8, Fast+` on RTX 40-series, `+ INT8 Attn & LateCFG, Fast+` on RTX 30-series / A4000)*: Zero-skip flagship quality tier combining `SageAttention-2 INT8` (`sm_80+`), `Late-CFG` (`68%` low-sigma tail delta reuse), and hardware `1×32 MXFP8` / `FP8` linears exclusively on Hires.fix & high-resolution refinement passes while keeping base passes in `FP16` to lock composition.
-- **`+ DeepCache (1:1), Turbo`**: Composition-locked fast daily tier adding conservative post-framing `1:1` (`1` full : `1` cached) `DeepCache` while preserving `FP16` base framing so compositions align closely with `Fast+`.
-- **`Full MXFP8 + DC 1:2, Turbo+`** *(shown as `Full FP8 + DC 1:2, Turbo+` on RTX 40-series, `+ DeepCache (1:2), Turbo+` on pre-Ada GPUs)*: Maximum-throughput batch exploration tier combining full-trajectory `1×32 MXFP8` / `FP8` linears with aggressive `1:2` (`1` full : `2` cached) `DeepCache` for rapid multi-image seed discovery.
+- **`+ INT8 & Hires MXFP8, Fast+`** *(shown as `+ INT8 & Hires FP8, Fast+` on RTX 40-series, `+ INT8 Attn & LateCFG, Fast+` on RTX 30-series / A4000)*: Zero-skip flagship quality tier combining `SageAttention-2 INT8` (`sm_80+`), interleaved `Late-CFG` (`1:2` refresh with true dual-branch final polish steps), and hardware `1×32 MXFP8` / `FP8` linears exclusively on Hires.fix & high-resolution refinement passes while keeping base passes in `FP16`.
+- **`+ Mid DeepCache, Turbo`**: Composition-locked fast daily tier adding coherent mid-window `1:2` `DeepCache` pairs (avoiding multistep solver sawtooth) and true final-step CFG polish while preserving `FP16` base framing.
+- **`Full MXFP8 + Max DC, Turbo+`** *(shown as `Full FP8 + Max DC, Turbo+` on RTX 40-series, `+ Max DeepCache, Turbo+` on pre-Ada GPUs)*: Maximum-throughput batch exploration tier combining full-trajectory `1×32 MXFP8` / `FP8` linears with wide-window `1:2` `DeepCache` for rapid multi-image seed discovery.
 - **`Eager, Slow`**: Unfused native PyTorch op-by-op eager execution for baseline benchmarking and debugging.
 
 ---

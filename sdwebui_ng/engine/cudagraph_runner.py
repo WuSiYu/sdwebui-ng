@@ -102,7 +102,9 @@ class CUDAGraphUNetRunner:
                 static_deep_feat,
                 use_triton=use_triton,
             )
-            cfg_mode = 1
+            # Never overwrite delta_buf on a shallow skip step (which lacks all 70 Cross-Attention layers);
+            # preserve the last full-UNet conditioned (cond - uncond) guidance delta for Late-CFG!
+            cfg_mode = 0
         elif kind == "full_save_deep":
             eps_out = self.unet.forward_precomputed(
                 x_in,
@@ -281,6 +283,72 @@ class CUDAGraphUNetRunner:
         return slot
 
 
+def _build_trajectory_step_kinds(
+    total_steps: int,
+    enable_late_cfg: bool,
+    late_cfg_start_ratio: float,
+    enable_deepcache: bool,
+    deepcache_interval: int,
+    deepcache_start_ratio: float,
+    deepcache_end_ratio: float,
+    pre_dc_cfg_reuse: bool = False,
+) -> list[str]:
+    """
+    Precomputes a conflict-free per-step schedule (`"full"`, `"full_save_deep"`, `"shallow_deep"`, `"single_cond"`):
+    - Reserves the final micro-detail polish step(s) as true `B=2` `"full"` CFG so fine hair/eyelash/edge textures
+      crystallize with live full-strength guidance instead of stale cached deltas.
+    - Places coherent `1:2` DeepCache skip pairs in `[dc_start, dc_end)` to avoid `1:1` multistep solver sawtooth.
+    - Interleaves `B=1` `Late-CFG` (`B2 -> B1 -> B1`) with periodic `B=2` anchor refreshes so `(cond - uncond)`
+      is never more than 2 steps old.
+    """
+    n = max(1, int(total_steps))
+    kinds = ["full"] * n
+    if n < 8 or (not enable_late_cfg and not enable_deepcache):
+        return kinds
+
+    is_aggressive_dc = enable_deepcache and float(deepcache_end_ratio) >= 0.80
+    polish_tail = 1 if (n < 12 or is_aggressive_dc) else 2
+    active_limit = max(1, n - polish_tail)
+
+    dc_s = n
+    dc_e = n
+    if enable_deepcache:
+        dc_int = max(2, int(deepcache_interval))
+        dc_s = max(1, int(round(n * float(deepcache_start_ratio))))
+        dc_e = min(active_limit, int(round(n * float(deepcache_end_ratio))))
+        if dc_e > dc_s + 1:
+            for s in range(dc_s, dc_e):
+                if (s - dc_s) % dc_int != 0:
+                    kinds[s] = "shallow_deep"
+        else:
+            dc_s, dc_e = n, n
+
+    if enable_late_cfg:
+        if pre_dc_cfg_reuse and enable_deepcache and 8 <= dc_s < n:
+            if dc_s - 3 >= 4:
+                for s in (dc_s - 2, dc_s - 1):
+                    if kinds[s] == "full":
+                        kinds[s] = "single_cond"
+
+        cfg_start = dc_e if (enable_deepcache and dc_s < n) else max(1, int(round(n * float(late_cfg_start_ratio))))
+        for s in range(cfg_start, active_limit):
+            if kinds[s] == "full" and (s - cfg_start) % 3 != 0:
+                kinds[s] = "single_cond"
+
+    last_full_idx: int | None = None
+    for s in range(n):
+        if kinds[s] == "full":
+            last_full_idx = s
+        elif kinds[s] == "shallow_deep":
+            if last_full_idx is None:
+                kinds[s] = "full"
+                last_full_idx = s
+            else:
+                kinds[last_full_idx] = "full_save_deep"
+
+    return kinds
+
+
 class PreparedTrajectoryDenoiser:
     """
     Per-generation trajectory wrapper that precomputes:
@@ -309,11 +377,12 @@ class PreparedTrajectoryDenoiser:
         enable_fp8: bool = False,
         fp8_start_ratio: float = 0.0,
         enable_late_cfg: bool = False,
-        late_cfg_start_ratio: float = 0.78,
+        late_cfg_start_ratio: float = 0.44,
         enable_deepcache: bool = False,
-        deepcache_interval: int = 2,
-        deepcache_start_ratio: float = 0.38,
-        deepcache_end_ratio: float = 0.85,
+        deepcache_interval: int = 3,
+        deepcache_start_ratio: float = 0.36,
+        deepcache_end_ratio: float = 0.72,
+        pre_dc_cfg_reuse: bool = False,
         inpaint_keep_mask: torch.Tensor | None = None,
         enable_region_cache: bool = False,
         region_cache_interval: int = 3,
@@ -341,11 +410,17 @@ class PreparedTrajectoryDenoiser:
             else 0
         )
         self.enable_late_cfg = enable_late_cfg and self.total_steps >= 8
-        self.late_cfg_start_step = int(self.total_steps * late_cfg_start_ratio)
         self.enable_deepcache = enable_deepcache and self.total_steps >= 8
-        self.dc_interval = max(2, int(deepcache_interval))
-        self.dc_start = int(self.total_steps * deepcache_start_ratio)
-        self.dc_end = int(self.total_steps * deepcache_end_ratio)
+        self._step_kinds = _build_trajectory_step_kinds(
+            total_steps=self.total_steps,
+            enable_late_cfg=self.enable_late_cfg,
+            late_cfg_start_ratio=late_cfg_start_ratio,
+            enable_deepcache=self.enable_deepcache,
+            deepcache_interval=deepcache_interval,
+            deepcache_start_ratio=deepcache_start_ratio,
+            deepcache_end_ratio=deepcache_end_ratio,
+            pre_dc_cfg_reuse=pre_dc_cfg_reuse,
+        )
 
         # Shared static buffers for delta (Late-CFG) and deep feature (DeepCache) across steps!
         # Keyed by (b_img, h_lat, w_lat) so CUDAGraph pointers stay bound across profile switches!
@@ -415,12 +490,13 @@ class PreparedTrajectoryDenoiser:
                 self._precomp_c_noises,
                 self._branches[0]["adm_full"],
             )
-            if self.enable_late_cfg:
+            if "single_cond" in self._step_kinds:
                 self._precomp_rb_single = self.unet.precompute_step_resblock_embeddings(
                     self._precomp_c_noises,
                     self._branches[0]["adm_cond"],
                 )
         self._deep_cache_valid = False
+        self._delta_cache_valid = False
 
         # Optional Dual-Rate Region Cache for Whole-Picture Inpainting:
         # Refreshes 70-layer background Self-Attention (K_bg, V_bg) every `region_cache_interval` steps,
@@ -554,20 +630,18 @@ class PreparedTrajectoryDenoiser:
         br = self._branches[branch_id]
         c_out, c_in = self.schedule.get_scalings(sigma_scalar.view(1))
 
-        # Decide step acceleration mode (Exact Full vs DeepCache vs Late-CFG B=1)
-        use_single_cfg = self.enable_late_cfg and sched_step >= self.late_cfg_start_step and call_idx > 0
-        if use_single_cfg:
-            kind = "single_cond"
-        elif self.enable_deepcache and self.dc_start <= sched_step < self.dc_end:
-            if (sched_step - self.dc_start) % self.dc_interval == 0 or not self._deep_cache_valid:
-                kind = "full_save_deep"
-                self._deep_cache_valid = True
-            else:
-                kind = "shallow_deep"
-        else:
-            kind = "full_save_deep" if (self.enable_deepcache and sched_step == max(0, self.dc_start - 1)) else "full"
-            if kind == "full_save_deep":
-                self._deep_cache_valid = True
+        # Fetch precomputed step acceleration kind (`full` / `full_save_deep` / `shallow_deep` / `single_cond`)
+        kind = self._step_kinds[min(max(0, sched_step), len(self._step_kinds) - 1)]
+        if kind == "single_cond" and (call_idx == 0 or not self._delta_cache_valid):
+            kind = "full"
+        elif kind == "shallow_deep" and not self._deep_cache_valid:
+            kind = "full_save_deep"
+
+        if kind == "full_save_deep":
+            self._deep_cache_valid = True
+            self._delta_cache_valid = True
+        elif kind == "full":
+            self._delta_cache_valid = True
 
         # Fetch precomputed or on-the-fly ResBlock FiLM embeddings for this sigma
         exact_sched_match = (

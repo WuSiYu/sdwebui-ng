@@ -41,16 +41,16 @@ def _build_preset_specs(hw=None) -> list[dict[str, str]]:
     hw = hw or get_hardware_profile()
     if hw.supports_mxfp8:
         fast_plus_label = "+ INT8 & Hires MXFP8, Fast+"
-        turbo_plus_label = "Full MXFP8 + DC 1:2, Turbo+"
+        turbo_plus_label = "Full MXFP8 + Max DC, Turbo+"
     elif hw.supports_fp8_linear:
         fast_plus_label = "+ INT8 & Hires FP8, Fast+"
-        turbo_plus_label = "Full FP8 + DC 1:2, Turbo+"
+        turbo_plus_label = "Full FP8 + Max DC, Turbo+"
     elif hw.supports_sage_int8:
         fast_plus_label = "+ INT8 Attn & LateCFG, Fast+"
-        turbo_plus_label = "+ DeepCache (1:2), Turbo+"
+        turbo_plus_label = "+ Max DeepCache, Turbo+"
     else:
         fast_plus_label = "+ LateCFG Cache, Fast+"
-        turbo_plus_label = "+ DeepCache (1:2), Turbo+"
+        turbo_plus_label = "+ Max DeepCache, Turbo+"
 
     return [
         {
@@ -61,17 +61,17 @@ def _build_preset_specs(hw=None) -> list[dict[str, str]]:
         {
             "id": "fast_plus",
             "label": fast_plus_label,
-            "subtitle": "Zero-skip flagship · INT8 attention, LateCFG 68%, and Hires MXFP8/FP8",
+            "subtitle": "Zero-skip flagship · INT8 attention, interleaved LateCFG + final true CFG, and Hires MXFP8/FP8",
         },
         {
             "id": "turbo",
-            "label": "+ DeepCache (1:1), Turbo",
-            "subtitle": "Composition-locked fast tier · FP16 base framing + 1:1 post-framing DeepCache",
+            "label": "+ Mid DeepCache, Turbo",
+            "subtitle": "Composition-locked fast tier · FP16 base framing + coherent mid-window DeepCache + final true CFG",
         },
         {
             "id": "turbo_plus",
             "label": turbo_plus_label,
-            "subtitle": "Maximum speed batch draft · Full-pass MXFP8/FP8 & 1:2 DeepCache",
+            "subtitle": "Maximum speed batch draft · Full-pass MXFP8/FP8 & wide-window DeepCache",
         },
         {
             "id": "slow",
@@ -324,9 +324,9 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         if opts.enable_late_cfg_cache:
             flags.append("LateCFG")
         if dm == "aggressive":
-            flags.append("DC-1:2")
+            flags.append("DC-Max")
         elif dm == "balanced":
-            flags.append("DC-1:1")
+            flags.append("DC-Mid")
         if fm != "off" and hw.supports_fp8_linear:
             fp8_tag = "MXFP8" if hw.supports_mxfp8 else "FP8"
             flags.append(f"{fp8_tag}-HR" if fm == "hires_only" else fp8_tag)
@@ -515,7 +515,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                     "use_l2_persistence": True,
                     "attention_backend": "sage_int8",
                     "enable_late_cfg_cache": True,
-                    "late_cfg_start_ratio": 0.68,
+                    "late_cfg_start_ratio": 0.44,
                     "fp8_linear_mode": "hires_only" if hw.supports_fp8_linear else "off",
                     "deepcache_mode": "off",
                 }
@@ -529,7 +529,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                     "use_l2_persistence": True,
                     "attention_backend": "sage_int8",
                     "enable_late_cfg_cache": True,
-                    "late_cfg_start_ratio": 0.68,
+                    "late_cfg_start_ratio": 0.44,
                     "fp8_linear_mode": "hires_only" if hw.supports_fp8_linear else "off",
                     "deepcache_mode": "balanced",
                 }
@@ -543,7 +543,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                     "use_l2_persistence": True,
                     "attention_backend": "sage_int8",
                     "enable_late_cfg_cache": True,
-                    "late_cfg_start_ratio": 0.68,
+                    "late_cfg_start_ratio": 0.44,
                     "fp8_linear_mode": "full" if hw.supports_fp8_linear else "off",
                     "deepcache_mode": "aggressive",
                 }

@@ -53,8 +53,8 @@ class EngineOptions:
     attention_backend: str = "cudnn_sdpa"  # "cudnn_sdpa" or "sage_int8"
     fp8_linear_mode: str = "off"  # "off" | "hires_only" | "full"
     enable_late_cfg_cache: bool = False
-    late_cfg_start_ratio: float = 0.68
-    deepcache_mode: str = "off"  # "off" | "balanced" (1:1) | "aggressive" (1:2)
+    late_cfg_start_ratio: float = 0.44
+    deepcache_mode: str = "off"  # "off" | "balanced" (mid-window) | "aggressive" (wide-window)
 
     # Output & Saving
     samples_save: bool = True

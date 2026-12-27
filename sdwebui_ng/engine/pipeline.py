@@ -650,13 +650,16 @@ class SDXLPipelineManager:
                     pass1_fp8 = fp8_mode == "full"
                     pass1_dc = dc_mode != "off"
                     if dc_mode == "aggressive":
-                        pass1_dc_int, pass1_dc_start, pass1_dc_end = 3, 0.36, 0.88
+                        pass1_dc_int, pass1_dc_start, pass1_dc_end = 3, 0.36, 0.84
+                        pass1_pre_cfg = False
                     elif dc_mode == "balanced":
-                        pass1_dc_int = 2
-                        pass1_dc_start = 0.50 if p.enable_hr else 0.38
-                        pass1_dc_end = 0.85
+                        pass1_dc_int = 3
+                        pass1_dc_start = 0.44 if p.enable_hr else 0.36
+                        pass1_dc_end = 0.72
+                        pass1_pre_cfg = not p.enable_hr
                     else:
-                        pass1_dc_int, pass1_dc_start, pass1_dc_end = 2, 0.38, 0.85
+                        pass1_dc_int, pass1_dc_start, pass1_dc_end = 3, 0.36, 0.72
+                        pass1_pre_cfg = False
 
                     traj1 = PreparedTrajectoryDenoiser(
                         runner=self.runner,
@@ -681,6 +684,7 @@ class SDXLPipelineManager:
                         deepcache_interval=pass1_dc_int,
                         deepcache_start_ratio=pass1_dc_start,
                         deepcache_end_ratio=pass1_dc_end,
+                        pre_dc_cfg_reuse=pass1_pre_cfg,
                     )
 
                     step_base = it * total_steps_per_iter
@@ -793,9 +797,11 @@ class SDXLPipelineManager:
                             hr_fp8 = fp8_mode in ("hires_only", "full")
                             hr_dc = dc_mode != "off"
                             if dc_mode == "aggressive":
-                                hr_dc_int, hr_dc_start, hr_dc_end = 3, 0.24, 0.88
+                                hr_dc_int, hr_dc_start, hr_dc_end = 3, 0.24, 0.84
+                                hr_pre_cfg = False
                             else:
-                                hr_dc_int, hr_dc_start, hr_dc_end = 2, 0.38, 0.85
+                                hr_dc_int, hr_dc_start, hr_dc_end = 3, 0.36, 0.72
+                                hr_pre_cfg = dc_mode == "balanced"
                             traj_hr = PreparedTrajectoryDenoiser(
                                 runner=self.runner,
                                 schedule=self.schedule,
@@ -819,6 +825,7 @@ class SDXLPipelineManager:
                                 deepcache_interval=hr_dc_int,
                                 deepcache_start_ratio=hr_dc_start,
                                 deepcache_end_ratio=hr_dc_end,
+                                pre_dc_cfg_reuse=hr_pre_cfg,
                             )
 
                             pbar_hr = tqdm(
@@ -1245,9 +1252,11 @@ class SDXLPipelineManager:
                         if dc_mode_i2i == "aggressive":
                             i2i_dc_int = 3
                             i2i_dc_start = 0.24 if p.denoising_strength <= 0.85 else 0.36
-                            i2i_dc_end = 0.88
+                            i2i_dc_end = 0.84
+                            i2i_pre_cfg = False
                         else:
-                            i2i_dc_int, i2i_dc_start, i2i_dc_end = 2, 0.38, 0.85
+                            i2i_dc_int, i2i_dc_start, i2i_dc_end = 3, 0.36, 0.72
+                            i2i_pre_cfg = dc_mode_i2i == "balanced"
 
                         traj = PreparedTrajectoryDenoiser(
                             runner=self.runner,
@@ -1294,6 +1303,7 @@ class SDXLPipelineManager:
                             deepcache_interval=i2i_dc_int,
                             deepcache_start_ratio=i2i_dc_start,
                             deepcache_end_ratio=i2i_dc_end,
+                            pre_dc_cfg_reuse=i2i_pre_cfg,
                             inpaint_keep_mask=latent_keep_mask if (has_mask and crop_box is None) else None,
                             enable_region_cache=bool(p.inpaint_region_cache and has_mask and crop_box is None),
                         )
