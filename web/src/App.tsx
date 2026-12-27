@@ -30,7 +30,12 @@ import { InpaintCanvas } from "./components/InpaintCanvas";
 import { Lightbox } from "./components/Lightbox";
 import { OutputStage, type StageSlot } from "./components/OutputStage";
 import { ParamsPanel } from "./components/ParamsPanel";
-import { SettingsView } from "./components/SettingsView";
+import { ResolutionInput } from "./components/ResolutionInput";
+import {
+  SettingsView,
+  getEnginePresetDescription,
+  getEnginePresetLabel,
+} from "./components/SettingsView";
 import type {
   BootstrapData,
   GalleryItem,
@@ -45,24 +50,33 @@ import {
   applyParsedToTxt2Img,
   extractPngTextParameters,
   fileToDataUrl,
+  snapTo8,
 } from "./utils/prompt";
 
-const NAV_SPECS: { id: TabId; zh: string; en: string; Icon: React.FC<any> }[] = [
+const PRIMARY_NAV_SPECS: { id: TabId; zh: string; en: string; Icon: React.FC<any> }[] = [
   { id: "txt2img", zh: "文生图", en: "txt2img", Icon: Sparkles },
   { id: "img2img", zh: "图生图 · 重绘", en: "img2img · Inpaint", Icon: Paintbrush },
   { id: "gallery", zh: "图库", en: "Gallery", Icon: LayoutGrid },
   { id: "upscale", zh: "超分放大", en: "Upscale", Icon: Maximize2 },
   { id: "inspector", zh: "图片信息", en: "PNG Info", Icon: FileSearch },
-  { id: "settings", zh: "设置", en: "Settings", Icon: SlidersHorizontal },
 ];
+
+function formatUpscalerLabel(u: string): string {
+  return u === "SwinIR_4x.v2" ? "SwinIR v2" : u;
+}
 
 export const App: React.FC = () => {
   const { lang, toggleLang, t } = useI18n();
-  const navItems = NAV_SPECS.map((n) => ({
+  const navItems = PRIMARY_NAV_SPECS.map((n) => ({
     id: n.id,
     label: t(n.zh, n.en),
     Icon: n.Icon,
   }));
+  const settingsNavItem = {
+    id: "settings" as TabId,
+    label: t("更多设置", "More Settings"),
+    Icon: SlidersHorizontal,
+  };
   // Theme (Default Antigravity Daylight Light Mode!)
   const [dark, setDark] = useState<boolean>(() => {
     try {
@@ -236,6 +250,7 @@ export const App: React.FC = () => {
   });
   const [i2iPreviewUrl, setI2iPreviewUrl] = useState<string | null>(null);
   const [i2iNaturalSize, setI2iNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const i2iLoadSeqRef = useRef<number>(0);
   const [i2iOutputs, setI2iOutputs] = useState<GeneratedItem[]>([]);
   const [i2iSelSlot, setI2iSelSlot] = useState<StageSlot>(0);
   const [i2iTelemetry, setI2iTelemetry] = useState("");
@@ -244,12 +259,16 @@ export const App: React.FC = () => {
   // Upscale (Extras) State — Default SwinIR v2 (SwinIR_4x.v2) @ 2.0x
   const [extSrcUrl, setExtSrcUrl] = useState<string | null>(null);
   const [extSrcData, setExtSrcData] = useState<{ dataUrl?: string; path?: string }>({});
+  const [extSrcSize, setExtSrcSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [extScale, setExtScale] = useState(2.0);
   const [extUp1, setExtUp1] = useState("SwinIR_4x.v2");
   const [extUp2, setExtUp2] = useState("None");
   const [extUp2Vis, setExtUp2Vis] = useState(0.0);
   const [extOut, setExtOut] = useState<{
     url: string;
+    path?: string;
+    width: number;
+    height: number;
     info: string;
   } | null>(null);
   const [extBusy, setExtBusy] = useState(false);
@@ -500,7 +519,9 @@ export const App: React.FC = () => {
       if (target === "txt2img") {
         setT2i((prev) => applyParsedToTxt2Img(parsed, prev, boot));
       } else {
-        setI2i((prev) => applyParsedToImg2Img(parsed, prev, boot));
+        setI2i((prev) =>
+          applyParsedToImg2Img(parsed, prev, boot, { preserveSize: i2iNaturalSize.w > 0 })
+        );
       }
       showToast(
         t(
@@ -513,10 +534,10 @@ export const App: React.FC = () => {
     }
   };
 
-  // Load Last Generated Image Parameters from Server / Disk (Excluding Seed)
+  // Load Last Generated Image Parameters from Server / Disk for the Specific Mode (Excluding Seed)
   const loadLastGeneratedParams = async (target: "txt2img" | "img2img") => {
     try {
-      const res = await studioApi.lastParams();
+      const res = await studioApi.lastParams(target);
       if (!res.found) {
         showToast(t("暂未找到历史生成记录", "No historical generation found"));
         return;
@@ -524,7 +545,12 @@ export const App: React.FC = () => {
       if (target === "txt2img") {
         setT2i((prev) => applyParsedToTxt2Img(res.parsed, prev, boot, { includeSeed: false }));
       } else {
-        setI2i((prev) => applyParsedToImg2Img(res.parsed, prev, boot, { includeSeed: false }));
+        setI2i((prev) =>
+          applyParsedToImg2Img(res.parsed, prev, boot, {
+            includeSeed: false,
+            preserveSize: i2iNaturalSize.w > 0,
+          })
+        );
       }
       showToast(
         res.filename
@@ -539,47 +565,46 @@ export const App: React.FC = () => {
     }
   };
 
-  // Unified Multi-line Text / Clipboard Parameter Parser
-  const parsePromptOrClipboard = async (target: "txt2img" | "img2img") => {
-    const currentPrompt = target === "txt2img" ? t2i.prompt : i2i.prompt;
+  // Auto-recognize & parse pasted A1111 generation parameter text on Prompt Paste
+  const handleAutoParsePaste = async (
+    pastedText: string,
+    target: "txt2img" | "img2img",
+    fallbackInsert: () => void
+  ) => {
     try {
-      let res = await studioApi.parseParams(currentPrompt);
-      if (!res.found && navigator.clipboard?.readText) {
-        try {
-          const clip = await navigator.clipboard.readText();
-          if (clip?.trim()) {
-            const clipRes = await studioApi.parseParams(clip);
-            if (clipRes.found) res = clipRes;
-          }
-        } catch {
-          // clipboard permission denied
-        }
-      }
-      if (!res.found) {
-        showToast(
-          t(
-            "未检测到生成参数文本（如 Steps: / Seed:）",
-            "No generation parameter text detected (e.g. Steps: / Seed:)"
-          )
-        );
+      const res = await studioApi.parseParams(pastedText);
+      const p = res.parsed || {};
+      const hasCoreKeys =
+        res.found &&
+        ("Steps" in p ||
+          "Negative prompt" in p ||
+          "Sampler" in p ||
+          "Seed" in p ||
+          "CFG scale" in p ||
+          "Size-1" in p);
+      if (!hasCoreKeys) {
+        fallbackInsert();
         return;
       }
       if (target === "txt2img") {
-        setT2i((prev) => applyParsedToTxt2Img(res.parsed, prev, boot));
+        setT2i((prev) => applyParsedToTxt2Img(p, prev, boot));
       } else {
-        setI2i((prev) => applyParsedToImg2Img(res.parsed, prev, boot));
+        setI2i((prev) =>
+          applyParsedToImg2Img(p, prev, boot, { preserveSize: i2iNaturalSize.w > 0 })
+        );
       }
-      showToast(t("已解析并回填全部生成参数", "Parsed and applied generation parameters"));
-    } catch (err: any) {
-      showToast(err?.message || t("解析参数失败", "Failed to parse parameters"));
+      showToast(t("已自动识别并填入生成参数", "Auto-detected and applied generation parameters"));
+    } catch {
+      fallbackInsert();
     }
   };
 
-  // Cross-Workspace Image Routing Helpers
+  // Cross-Workspace Image Routing Helpers (Always uses REAL pixel resolution of source image!)
   const loadIntoImg2Img = async (
-    src: { url: string; path?: string; infotext?: string },
+    src: { url: string; path?: string; infotext?: string; width?: number; height?: number },
     targetMode: "img2img" | "inpaint" | "inpaint_sketch"
   ) => {
+    const seq = ++i2iLoadSeqRef.current;
     let parsed: Record<string, any> = {};
     if (src.infotext) {
       try {
@@ -589,15 +614,22 @@ export const App: React.FC = () => {
         // ignore
       }
     }
+    if (i2iLoadSeqRef.current !== seq) return;
+
+    const knownW = src.width && src.width > 0 ? src.width : 0;
+    const knownH = src.height && src.height > 0 ? src.height : 0;
     setI2iPreviewUrl(src.url);
-    const im = new Image();
-    im.onload = () => setI2iNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
-    im.src = src.url;
+    if (knownW > 0 && knownH > 0) {
+      setI2iNaturalSize({ w: knownW, h: knownH });
+    }
 
     setI2i((prev) => {
       const base = Object.keys(parsed).length ? applyParsedToImg2Img(parsed, prev, boot) : prev;
       return {
         ...base,
+        ...(knownW > 0 && knownH > 0
+          ? { width: snapTo8(knownW), height: snapTo8(knownH) }
+          : {}),
         mode: targetMode,
         maskSourceMode: "sketch",
         init_path: src.path || null,
@@ -606,12 +638,36 @@ export const App: React.FC = () => {
         sketch_image: null,
       };
     });
+
+    const im = new Image();
+    im.onload = () => {
+      if (i2iLoadSeqRef.current !== seq) return;
+      const nw = im.naturalWidth;
+      const nh = im.naturalHeight;
+      if (nw > 0 && nh > 0) {
+        setI2iNaturalSize({ w: nw, h: nh });
+        setI2i((prev) => ({
+          ...prev,
+          width: snapTo8(nw),
+          height: snapTo8(nh),
+        }));
+      }
+    };
+    im.src = src.url;
+
     setTab("img2img");
   };
 
-  const loadIntoUpscale = (src: { url: string; path?: string }) => {
+  const loadIntoUpscale = (src: { url: string; path?: string; width?: number; height?: number }) => {
     setExtSrcUrl(src.url);
     setExtSrcData(src.path ? { path: src.path } : { dataUrl: src.url });
+    if (src.width && src.height) {
+      setExtSrcSize({ w: src.width, h: src.height });
+    } else {
+      const im = new Image();
+      im.onload = () => setExtSrcSize({ w: im.naturalWidth, h: im.naturalHeight });
+      im.src = src.url;
+    }
     setTab("upscale");
   };
 
@@ -651,7 +707,8 @@ export const App: React.FC = () => {
     try {
       const res = await studioApi.setPreset(presetId);
       setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
-      const label = boot?.presets.find((x) => x.id === presetId)?.label || presetId;
+      const label =
+        getEnginePresetLabel(presetId, boot?.presets.find((x) => x.id === presetId)?.label);
       showToast(t(`加速档位已切换至 ${label}`, `Preset switched to ${label}`));
     } catch (err: any) {
       showToast(err?.message || t("切换加速档位失败", "Failed to switch preset"));
@@ -679,14 +736,16 @@ export const App: React.FC = () => {
     }
   };
 
-  const activeNav = navItems.find((n) => n.id === tab) || navItems[0];
+  const activeNav =
+    tab === "settings" ? settingsNavItem : navItems.find((n) => n.id === tab) || navItems[0];
   const showRightParams = tab === "txt2img" || tab === "img2img";
 
   const renderSidebarContent = (onItemClick?: () => void) => (
-    <div className="h-full flex flex-col justify-between p-3 select-none">
-      <div className="space-y-5">
+    <div className="h-full flex flex-col p-3 select-none overflow-y-auto">
+      {/* Top Group: Brand + Primary Nav + Models & Engine */}
+      <div className="space-y-4">
         {/* Brand Row */}
-        <div className="flex items-center justify-between px-1.5 pt-0.5">
+        <div className="flex items-center justify-between pl-1.5 pr-0.5 pt-0.5">
           <div className="flex items-center gap-2">
             <div className="w-6 h-6 rounded-lg bg-[#eef3fe] dark:bg-blue-500/20 flex items-center justify-center text-[#1a73e8] dark:text-blue-400">
               <Sparkles className="w-3.5 h-3.5" />
@@ -727,7 +786,7 @@ export const App: React.FC = () => {
                   setTab(id);
                   onItemClick?.();
                 }}
-                className={`w-full flex items-center gap-2.5 h-9 px-2.5 rounded-xl text-[13px] transition ${
+                className={`w-full flex items-center gap-2.5 h-9 px-2.5 rounded-xl text-[13px] transition cursor-pointer ${
                   active
                     ? "bg-[#e8eaed] dark:bg-white/10 text-gray-900 dark:text-white font-semibold"
                     : "text-gray-600 dark:text-gray-400 hover:bg-gray-200/50 dark:hover:bg-white/6 hover:text-gray-900 dark:hover:text-gray-100 font-medium"
@@ -741,8 +800,8 @@ export const App: React.FC = () => {
         </nav>
 
         {/* Model & Engine Profile Stack */}
-        <div className="pt-3 border-t border-[#e6e8ee] dark:border-white/8 space-y-3 px-1">
-          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+        <div className="pt-3 border-t border-[#e6e8ee] dark:border-white/8 space-y-2.5">
+          <div className="flex items-center justify-between px-0.5 text-[11px] font-semibold uppercase tracking-wider text-gray-400">
             <span>Models & Engine</span>
             <button
               type="button"
@@ -755,7 +814,7 @@ export const App: React.FC = () => {
           </div>
 
           <div className="space-y-1">
-            <label className="block text-[11px] text-gray-500 dark:text-gray-400">
+            <label className="block px-0.5 text-[11px] text-gray-500 dark:text-gray-400">
               SDXL Checkpoint
             </label>
             <select
@@ -764,7 +823,7 @@ export const App: React.FC = () => {
               onChange={(e) => {
                 if (e.target.value) handleCheckpointChange(e.target.value);
               }}
-              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none truncate disabled:opacity-60"
+              className="w-full h-8.5 px-2.5 rounded-xl bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none truncate disabled:opacity-60"
             >
               {(boot?.checkpoints || []).length === 0 ? (
                 <option value="">{t("未发现模型", "No checkpoint found")}</option>
@@ -779,11 +838,13 @@ export const App: React.FC = () => {
           </div>
 
           <div className="space-y-1">
-            <label className="block text-[11px] text-gray-500 dark:text-gray-400">SD VAE</label>
+            <label className="block px-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+              SD VAE
+            </label>
             <select
               value={boot?.status.vae || "Automatic"}
               onChange={(e) => handleVaeChange(e.target.value)}
-              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none"
+              className="w-full h-8.5 px-2.5 rounded-xl bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs text-gray-800 dark:text-gray-100 outline-none"
             >
               {(boot?.vaes || ["Automatic", "None"]).map((v) => (
                 <option key={v} value={v}>
@@ -794,7 +855,7 @@ export const App: React.FC = () => {
           </div>
 
           <div className="space-y-1">
-            <label className="flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400">
+            <label className="flex items-center gap-1 px-0.5 text-[11px] text-gray-500 dark:text-gray-400">
               <Zap className="w-3 h-3 text-[#1a73e8]" />
               <span>{t("加速档位", "Engine Preset")}</span>
             </label>
@@ -805,7 +866,7 @@ export const App: React.FC = () => {
                   handlePresetChange(e.target.value);
                 }
               }}
-              className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs font-medium text-gray-800 dark:text-gray-100 outline-none"
+              className="w-full h-8.5 px-2.5 rounded-xl bg-white dark:bg-[#191d27] border border-[#e3e6ec] dark:border-white/10 text-xs font-medium text-gray-800 dark:text-gray-100 outline-none"
             >
               {boot?.status.preset_id === "custom" && (
                 <option value="custom" disabled>
@@ -814,75 +875,89 @@ export const App: React.FC = () => {
               )}
               {(boot?.presets || []).map((pr) => (
                 <option key={pr.id} value={pr.id}>
-                  {pr.label}
+                  {getEnginePresetLabel(pr.id, pr.label)}
                 </option>
               ))}
             </select>
-            <p className="text-[10.5px] text-gray-400 leading-snug pt-0.5">
+            <p className="px-0.5 text-[10.5px] text-gray-400 leading-snug pt-0.5">
               {boot?.status.preset_id === "custom"
                 ? boot.status.engine_flags.slice(1).join(" · ") || t("自定义加速组合", "Custom acceleration flags")
-                : boot?.presets.find((p) => p.id === boot.status.preset_id)?.subtitle}
+                : getEnginePresetDescription(boot?.status.preset_id || "exact_fast", t, true)}
             </p>
           </div>
         </div>
       </div>
 
-      {/* Sidebar Bottom GPU Telemetry & Theme Toggle */}
-      <div className="pt-3 border-t border-[#e6e8ee] dark:border-white/8 space-y-2 px-1">
-        {boot?.status && (
-          <div className="rounded-xl bg-white dark:bg-[#181c26] border border-[#e6e8ee] dark:border-white/8 p-2.5 text-[11px] space-y-1">
-            <div className="flex items-center justify-between font-medium text-gray-700 dark:text-gray-200">
-              <span className="inline-flex items-center gap-1.5 truncate">
-                <Cpu className="w-3.5 h-3.5 text-[#1a73e8]" />
-                <span className="truncate">{boot.status.gpu_name.replace("NVIDIA GeForce ", "")}</span>
-              </span>
-              <span className="font-mono text-[10.5px] text-gray-500">
-                {boot.status.vram_allocated_gb}G
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {boot.status.engine_flags.map((fl) => (
-                <span
-                  key={fl}
-                  className="px-1.5 py-0.2 rounded bg-[#eef3fe] dark:bg-blue-500/15 text-[10px] font-mono text-[#1967d2] dark:text-blue-300"
-                >
-                  {fl}
+      {/* Bottom Group (flex gap sits between Engine Preset above and More Settings below!) */}
+      <div className="mt-auto pt-4 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => {
+            setTab("settings");
+            onItemClick?.();
+          }}
+          className={`w-full flex items-center gap-2.5 h-9 px-2.5 rounded-xl text-[13px] transition cursor-pointer ${
+            tab === "settings"
+              ? "bg-[#e8eaed] dark:bg-white/10 text-gray-900 dark:text-white font-semibold"
+              : "text-gray-600 dark:text-gray-400 hover:bg-gray-200/50 dark:hover:bg-white/6 hover:text-gray-900 dark:hover:text-gray-100 font-medium"
+          }`}
+        >
+          <SlidersHorizontal className="w-4 h-4 flex-shrink-0" />
+          <span className="truncate">{settingsNavItem.label}</span>
+        </button>
+
+        <div className="pt-2.5 border-t border-[#e6e8ee] dark:border-white/8 space-y-2">
+          {boot?.status && (
+            <div className="rounded-xl bg-white dark:bg-[#181c26] border border-[#e6e8ee] dark:border-white/8 p-2.5 text-[11px] space-y-1">
+              <div className="flex items-center justify-between font-medium text-gray-700 dark:text-gray-200">
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <Cpu className="w-3.5 h-3.5 text-[#1a73e8]" />
+                  <span className="truncate">{boot.status.gpu_name.replace("NVIDIA GeForce ", "")}</span>
                 </span>
-              ))}
+                <span className="font-mono text-[10.5px] text-gray-500">
+                  {boot.status.vram_allocated_gb}G
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {boot.status.engine_flags.map((fl) => (
+                  <span
+                    key={fl}
+                    className="px-1.5 py-0.2 rounded bg-[#eef3fe] dark:bg-blue-500/15 text-[10px] font-mono text-[#1967d2] dark:text-blue-300"
+                  >
+                    {fl}
+                  </span>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
-        <div className="space-y-1">
-          <button
-            type="button"
-            onClick={toggleLang}
-            className="w-full flex items-center justify-between h-8 px-2.5 rounded-xl hover:bg-gray-200/50 dark:hover:bg-white/8 text-xs font-medium text-gray-600 dark:text-gray-300 transition cursor-pointer"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Languages className="w-3.5 h-3.5" />
-              <span>{t("界面语言", "Language")}</span>
-            </span>
-            <span className="text-[11px] font-mono text-gray-400">
-              {lang === "en" ? "English" : "中文"}
-            </span>
-          </button>
+          <div className="grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              onClick={toggleLang}
+              title={t("切换界面语言", "Switch language")}
+              className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-xl hover:bg-gray-200/50 dark:hover:bg-white/8 text-xs font-medium text-gray-600 dark:text-gray-300 transition cursor-pointer"
+            >
+              <Languages className="w-3.5 h-3.5 flex-shrink-0" />
+              <span className="truncate">{lang === "en" ? "English" : "中文"}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setDark((d) => !d)}
-            className="w-full flex items-center justify-between h-8 px-2.5 rounded-xl hover:bg-gray-200/50 dark:hover:bg-white/8 text-xs font-medium text-gray-600 dark:text-gray-300 transition cursor-pointer"
-          >
-            <span className="inline-flex items-center gap-2">
-              {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-              <span>
-                {dark
-                  ? t("切换浅色模式", "Light Mode")
-                  : t("切换深色模式", "Dark Mode")}
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              title={dark ? t("切换浅色模式", "Switch to Light Mode") : t("切换深色模式", "Switch to Dark Mode")}
+              className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-xl hover:bg-gray-200/50 dark:hover:bg-white/8 text-xs font-medium text-gray-600 dark:text-gray-300 transition cursor-pointer"
+            >
+              {dark ? (
+                <Sun className="w-3.5 h-3.5 flex-shrink-0" />
+              ) : (
+                <Moon className="w-3.5 h-3.5 flex-shrink-0" />
+              )}
+              <span className="truncate">
+                {dark ? t("浅色", "Light") : t("深色", "Dark")}
               </span>
-            </span>
-            <span className="text-[11px] font-mono text-gray-400">{dark ? "Dark" : "Light"}</span>
-          </button>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -956,6 +1031,22 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setTab("settings")}
+              title={settingsNavItem.label}
+              className={`group relative w-9 h-9 rounded-xl flex items-center justify-center transition cursor-pointer ${
+                tab === "settings"
+                  ? "bg-[#e8eaed] dark:bg-white/12 text-[#1a73e8] dark:text-blue-400 shadow-2xs"
+                  : "text-gray-500 dark:text-gray-400 hover:bg-gray-200/55 dark:hover:bg-white/8 hover:text-gray-900 dark:hover:text-white"
+              }`}
+            >
+              <SlidersHorizontal className="w-[17px] h-[17px]" />
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-12 px-2.5 py-1 rounded-lg bg-gray-900 dark:bg-white text-white dark:text-gray-900 text-[11.5px] font-medium whitespace-nowrap shadow-md z-50">
+                {settingsNavItem.label}
+              </span>
+            </button>
+            <div className="w-5 h-px bg-[#e5e7eb] dark:bg-white/10 my-0.5" />
             <button
               type="button"
               onClick={toggleLang}
@@ -1104,7 +1195,7 @@ export const App: React.FC = () => {
                   onGenerate={runTxt2Img}
                   onInterrupt={handleInterrupt}
                   onImportPngFile={(f) => importPngParams(f, "txt2img")}
-                  onParseText={() => parsePromptOrClipboard("txt2img")}
+                  onAutoParsePaste={(txt, fb) => handleAutoParsePaste(txt, "txt2img", fb)}
                   onLoadLastParams={() => loadLastGeneratedParams("txt2img")}
                 />
               </div>
@@ -1179,7 +1270,9 @@ export const App: React.FC = () => {
                             }
                             className="rounded accent-[#1a73e8]"
                           />
-                          <span>{t("局部背景缓存", "Region Cache")}</span>
+                          <span>
+                            {t("隔步缓存（小局部inpaint加速）", "Step Cache (Small-Region Inpaint)")}
+                          </span>
                         </label>
                       )}
                   </div>
@@ -1199,10 +1292,14 @@ export const App: React.FC = () => {
                         }
                         backgroundUrl={i2iPreviewUrl}
                         onBackgroundUpload={(dataUrl, w, h) => {
+                          i2iLoadSeqRef.current += 1;
                           setI2iPreviewUrl(dataUrl);
                           setI2iNaturalSize({ w, h });
                           setI2i((p) => ({
                             ...p,
+                            ...(w > 0 && h > 0
+                              ? { width: snapTo8(w), height: snapTo8(h) }
+                              : {}),
                             init_image: dataUrl,
                             init_path: null,
                             mask_image: null,
@@ -1240,10 +1337,22 @@ export const App: React.FC = () => {
                             onChange={async (e) => {
                               const f = e.target.files?.[0];
                               if (!f) return;
+                              const seq = ++i2iLoadSeqRef.current;
                               const url = await fileToDataUrl(f);
                               const im = new Image();
-                              im.onload = () =>
-                                setI2iNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
+                              im.onload = () => {
+                                if (i2iLoadSeqRef.current !== seq) return;
+                                const nw = im.naturalWidth;
+                                const nh = im.naturalHeight;
+                                setI2iNaturalSize({ w: nw, h: nh });
+                                if (nw > 0 && nh > 0) {
+                                  setI2i((p) => ({
+                                    ...p,
+                                    width: snapTo8(nw),
+                                    height: snapTo8(nh),
+                                  }));
+                                }
+                              };
                               im.src = url;
                               setI2iPreviewUrl(url);
                               setI2i((p) => ({
@@ -1320,18 +1429,162 @@ export const App: React.FC = () => {
                   />
                 </div>
 
+                {/* Inline Inpaint Controls Bar (Always accessible even when right Parameters drawer is closed) */}
+                {(i2i.mode === "inpaint" ||
+                  (i2i.mode === "inpaint_sketch" && i2i.sketch_inpaint_only)) && (
+                  <div className="rounded-2xl bg-[#f8f9fb] dark:bg-[#151821] border border-[#e5e8ef] dark:border-[#262c3b] px-3.5 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2.5 text-xs">
+                    {/* Mask Mode */}
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                        {t("蒙版模式", "Mask mode")}
+                      </span>
+                      <div className="inline-flex rounded-lg bg-white dark:bg-[#1d2230] p-0.5 border border-[#e5e7ed] dark:border-white/10">
+                        {(
+                          [
+                            [false, t("重绘蒙版", "Inpaint masked")],
+                            [true, t("重绘非蒙版", "Inpaint not masked")],
+                          ] as const
+                        ).map(([val, lbl]) => (
+                          <button
+                            key={String(val)}
+                            type="button"
+                            onClick={() => setI2i((p) => ({ ...p, inpaint_mask_invert: val }))}
+                            className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
+                              i2i.inpaint_mask_invert === val
+                                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                                : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Masked Content Fill */}
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                        {t("蒙版内容", "Masked content")}
+                      </span>
+                      <div className="inline-flex rounded-lg bg-white dark:bg-[#1d2230] p-0.5 border border-[#e5e7ed] dark:border-white/10">
+                        {(
+                          [
+                            t("填充", "Fill"),
+                            t("原图", "Original"),
+                            t("潜噪", "Noise"),
+                            t("潜空", "Nothing"),
+                          ] as const
+                        ).map((lbl, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setI2i((p) => ({ ...p, inpainting_fill: idx }))}
+                            className={`px-2 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
+                              i2i.inpainting_fill === idx
+                                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                                : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Inpaint Area */}
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                        {t("重绘区域", "Inpaint area")}
+                      </span>
+                      <div className="inline-flex rounded-lg bg-white dark:bg-[#1d2230] p-0.5 border border-[#e5e7ed] dark:border-white/10">
+                        {(
+                          [
+                            [false, t("全图", "Whole picture")],
+                            [true, t("仅蒙版区域", "Only masked")],
+                          ] as const
+                        ).map(([val, lbl]) => (
+                          <button
+                            key={String(val)}
+                            type="button"
+                            onClick={() => setI2i((p) => ({ ...p, inpaint_full_res: val }))}
+                            className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
+                              i2i.inpaint_full_res === val
+                                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                                : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Edge Transition / Mask Blur */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                        {t("边缘过渡", "Mask blur")}
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={64}
+                        value={Math.min(64, Math.max(0, i2i.mask_blur))}
+                        onChange={(e) => setI2i((p) => ({ ...p, mask_blur: Number(e.target.value) }))}
+                        className="agy-range w-20"
+                      />
+                      <ResolutionInput
+                        value={i2i.mask_blur}
+                        min={0}
+                        max={128}
+                        step={1}
+                        ariaLabel={t("边缘过渡", "Mask blur")}
+                        onChange={(v) => setI2i((p) => ({ ...p, mask_blur: v }))}
+                      />
+                    </div>
+
+                    {/* Only-Masked Padding */}
+                    {i2i.inpaint_full_res && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                          {t("局部边距", "Padding")}
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={256}
+                          step={4}
+                          value={Math.min(256, Math.max(0, i2i.inpaint_full_res_padding))}
+                          onChange={(e) =>
+                            setI2i((p) => ({ ...p, inpaint_full_res_padding: Number(e.target.value) }))
+                          }
+                          className="agy-range w-20"
+                        />
+                        <ResolutionInput
+                          value={i2i.inpaint_full_res_padding}
+                          min={0}
+                          max={512}
+                          step={4}
+                          ariaLabel={t("局部边距", "Padding")}
+                          onChange={(v) => setI2i((p) => ({ ...p, inpaint_full_res_padding: v }))}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <Composer
                   mode="img2img"
                   state={i2i}
                   onChange={(patch) => setI2i((p) => ({ ...p, ...patch }))}
                   boot={boot}
                   lastSeed={i2iLastSeed}
+                  naturalSize={i2iNaturalSize}
                   isGenerating={isGenerating}
                   stoppingAfterCurrent={stoppingAfterCurrent}
                   onGenerate={runImg2Img}
                   onInterrupt={handleInterrupt}
                   onImportPngFile={(f) => importPngParams(f, "img2img")}
-                  onParseText={() => parsePromptOrClipboard("img2img")}
+                  onAutoParsePaste={(txt, fb) => handleAutoParsePaste(txt, "img2img", fb)}
                   onLoadLastParams={() => loadLastGeneratedParams("img2img")}
                 />
               </div>
@@ -1377,26 +1630,79 @@ export const App: React.FC = () => {
                         const url = await fileToDataUrl(f);
                         setExtSrcUrl(url);
                         setExtSrcData({ dataUrl: url });
+                        const im = new Image();
+                        im.onload = () => setExtSrcSize({ w: im.naturalWidth, h: im.naturalHeight });
+                        im.src = url;
                         e.target.value = "";
                       }}
                     />
                   </label>
 
                   <div className="rounded-2xl border border-[#e6e8ee] dark:border-[#242936] bg-[#f9fafb] dark:bg-[#151821] p-4 space-y-3.5">
-                    <div>
-                      <div className="flex justify-between mb-1">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
                         <span className="text-gray-500">{t("放大倍率", "Scale by")}</span>
-                        <span className="font-mono font-semibold">{extScale}×</span>
+                        <span className="inline-flex items-center rounded-md bg-white dark:bg-[#191d27] border border-gray-200 dark:border-white/12 px-1.5 h-6.5">
+                          <input
+                            type="number"
+                            min={1}
+                            max={8}
+                            step={0.05}
+                            value={extScale}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v) && v >= 1 && v <= 8) {
+                                setExtScale(v);
+                              }
+                            }}
+                            className="w-12 bg-transparent text-right font-mono font-semibold text-xs text-gray-800 dark:text-gray-100 outline-none"
+                          />
+                          <span className="ml-0.5 text-[11px] font-mono text-gray-400">×</span>
+                        </span>
                       </div>
                       <input
                         type="range"
                         min={1}
                         max={8}
                         step={0.05}
-                        value={extScale}
+                        value={Math.min(8, Math.max(1, extScale))}
                         onChange={(e) => setExtScale(Number(e.target.value))}
                         className="agy-range w-full"
                       />
+                      {extSrcSize.w > 0 && extSrcSize.h > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11.5px] text-gray-500">
+                          <span>
+                            {t("目标分辨率", "Target size")} ({extSrcSize.w}×{extSrcSize.h} →)
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <ResolutionInput
+                              value={Math.round(extSrcSize.w * extScale)}
+                              min={extSrcSize.w}
+                              max={extSrcSize.w * 8}
+                              step={1}
+                              suffix=""
+                              ariaLabel={t("超分目标宽度", "Upscale target width")}
+                              onChange={(w) => {
+                                const sc = Math.min(8, Math.max(1, Number((w / extSrcSize.w).toFixed(3))));
+                                setExtScale(sc);
+                              }}
+                            />
+                            <span className="text-gray-400">×</span>
+                            <ResolutionInput
+                              value={Math.round(extSrcSize.h * extScale)}
+                              min={extSrcSize.h}
+                              max={extSrcSize.h * 8}
+                              step={1}
+                              suffix="px"
+                              ariaLabel={t("超分目标高度", "Upscale target height")}
+                              onChange={(h) => {
+                                const sc = Math.min(8, Math.max(1, Number((h / extSrcSize.h).toFixed(3))));
+                                setExtScale(sc);
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
@@ -1411,7 +1717,7 @@ export const App: React.FC = () => {
                         >
                           {(boot?.pixel_upscalers || ["SwinIR_4x.v2", "Lanczos"]).map((u) => (
                             <option key={u} value={u}>
-                              {u === "SwinIR_4x.v2" ? "SwinIR v2 (SwinIR_4x.v2)" : u}
+                              {formatUpscalerLabel(u)}
                             </option>
                           ))}
                         </select>
@@ -1427,7 +1733,7 @@ export const App: React.FC = () => {
                         >
                           {["None", ...(boot?.pixel_upscalers || [])].map((u) => (
                             <option key={u} value={u}>
-                              {u === "SwinIR_4x.v2" ? "SwinIR v2 (SwinIR_4x.v2)" : u}
+                              {formatUpscalerLabel(u)}
                             </option>
                           ))}
                         </select>
@@ -1474,7 +1780,10 @@ export const App: React.FC = () => {
                           });
                           setExtOut({
                             url: r.url,
-                            info: `${r.src_width}×${r.src_height} → ${r.width}×${r.height} (${extUp1})`,
+                            path: r.path || undefined,
+                            width: r.width,
+                            height: r.height,
+                            info: `${r.src_width}×${r.src_height} → ${r.width}×${r.height} (${formatUpscalerLabel(extUp1)})`,
                           });
                         } catch (err: any) {
                           showToast(err?.message || t("超分失败", "Upscale failed"));
@@ -1507,7 +1816,47 @@ export const App: React.FC = () => {
                     )}
                   </div>
                   {extOut && (
-                    <p className="text-xs font-mono text-gray-500 px-1">{extOut.info}</p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                      <p className="text-xs font-mono text-gray-500">{extOut.info}</p>
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            loadIntoImg2Img(
+                              {
+                                url: extOut.url,
+                                path: extOut.path,
+                                width: extOut.width,
+                                height: extOut.height,
+                              },
+                              "img2img"
+                            )
+                          }
+                          className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#191d27] hover:bg-gray-50 text-gray-700 dark:text-gray-200 cursor-pointer"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>{t("送到图生图", "Send to img2img")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            loadIntoImg2Img(
+                              {
+                                url: extOut.url,
+                                path: extOut.path,
+                                width: extOut.width,
+                                height: extOut.height,
+                              },
+                              "inpaint"
+                            )
+                          }
+                          className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#191d27] hover:bg-gray-50 text-gray-700 dark:text-gray-200 cursor-pointer"
+                        >
+                          <Paintbrush className="w-3.5 h-3.5" />
+                          <span>{t("局部重绘", "Inpaint")}</span>
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
               </div>
@@ -1637,9 +1986,13 @@ export const App: React.FC = () => {
                 options={boot.options}
                 presets={boot.presets}
                 onSave={async (updates) => {
-                  const res = await studioApi.updateOptions(updates);
-                  setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
-                  showToast(t("配置已保存并生效", "Settings saved and applied"));
+                  try {
+                    const res = await studioApi.updateOptions(updates);
+                    setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+                  } catch (err: any) {
+                    showToast(err?.message || t("保存配置失败", "Failed to save settings"));
+                    throw err;
+                  }
                 }}
               />
             )}
@@ -1658,19 +2011,20 @@ export const App: React.FC = () => {
                 }
                 boot={boot}
                 lastSeed={tab === "img2img" ? i2iLastSeed : t2iLastSeed}
+                naturalSize={tab === "img2img" ? i2iNaturalSize : undefined}
                 onMatchImageSize={
                   tab === "img2img"
                     ? () => {
                         if (i2iNaturalSize.w > 0) {
                           setI2i((p) => ({
                             ...p,
-                            width: Math.floor(i2iNaturalSize.w / 8) * 8,
-                            height: Math.floor(i2iNaturalSize.h / 8) * 8,
+                            width: snapTo8(i2iNaturalSize.w),
+                            height: snapTo8(i2iNaturalSize.h),
                           }));
                           showToast(
                             t(
-                              `已匹配原图尺寸 ${i2iNaturalSize.w}×${i2iNaturalSize.h}`,
-                              `Matched source dimensions ${i2iNaturalSize.w}×${i2iNaturalSize.h}`
+                              `已恢复原生分辨率 ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`,
+                              `Restored native resolution ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`
                             )
                           );
                         } else {
@@ -1713,19 +2067,20 @@ export const App: React.FC = () => {
                   }
                   boot={boot}
                   lastSeed={tab === "img2img" ? i2iLastSeed : t2iLastSeed}
+                  naturalSize={tab === "img2img" ? i2iNaturalSize : undefined}
                   onMatchImageSize={
                     tab === "img2img"
                       ? () => {
                           if (i2iNaturalSize.w > 0) {
                             setI2i((p) => ({
                               ...p,
-                              width: Math.floor(i2iNaturalSize.w / 8) * 8,
-                              height: Math.floor(i2iNaturalSize.h / 8) * 8,
+                              width: snapTo8(i2iNaturalSize.w),
+                              height: snapTo8(i2iNaturalSize.h),
                             }));
                             showToast(
                               t(
-                                `已匹配原图尺寸 ${i2iNaturalSize.w}×${i2iNaturalSize.h}`,
-                                `Matched source dimensions ${i2iNaturalSize.w}×${i2iNaturalSize.h}`
+                                `已恢复原生分辨率 ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`,
+                                `Restored native resolution ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`
                               )
                             );
                           }

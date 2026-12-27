@@ -182,6 +182,7 @@ class SDXLPipelineManager:
         self._file_counter = 0
         self.last_infotext: str = ""
         self.last_image_name: str = ""
+        self.last_infotext_by_mode: dict[str, tuple[str, str]] = {}
 
     def interrupt(self) -> None:
         self.state.stop_after_current = True
@@ -430,8 +431,11 @@ class SDXLPipelineManager:
             if record_stream:
                 if info:
                     self.last_infotext = info
-                    if out_path is not None:
-                        self.last_image_name = out_path.name
+                    img_name = out_path.name if out_path is not None else ""
+                    if img_name:
+                        self.last_image_name = img_name
+                    mode_key = "txt2img" if subdir_name == "txt2img-images" else "img2img"
+                    self.last_infotext_by_mode[mode_key] = (info, img_name)
                 self.state.stream_entries.append(
                     StreamedImageEntry(
                         future=fut,
@@ -1392,8 +1396,10 @@ class SDXLPipelineManager:
 
                             if info_s:
                                 self.last_infotext = info_s
-                                if out_path_ov is not None:
-                                    self.last_image_name = out_path_ov.name
+                                ov_name = out_path_ov.name if out_path_ov is not None else ""
+                                if ov_name:
+                                    self.last_image_name = ov_name
+                                self.last_infotext_by_mode["img2img"] = (info_s, ov_name)
                             self.state.stream_entries.append(
                                 StreamedImageEntry(
                                     future=fut_ov,

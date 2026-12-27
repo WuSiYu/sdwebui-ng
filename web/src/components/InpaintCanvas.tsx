@@ -58,6 +58,10 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
   colorRef.current = brushColor;
   const modeRef = useRef(canvasMode);
   modeRef.current = canvasMode;
+  const onMaskChangeRef = useRef(onMaskChange);
+  onMaskChangeRef.current = onMaskChange;
+  const onSketchChangeRef = useRef(onSketchChange);
+  onSketchChangeRef.current = onSketchChange;
 
   const undoStackRef = useRef<ImageData[]>([]);
   const loadedUrlRef = useRef<string | null>(null);
@@ -82,9 +86,9 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
     const mCanvas = maskCanvasRef.current;
     if (!w || !h || !mCanvas) {
       if (modeRef.current === "color_sketch") {
-        onSketchChange?.(null);
+        onSketchChangeRef.current?.(null);
       } else {
-        onMaskChange(null);
+        onMaskChangeRef.current(null);
       }
       return;
     }
@@ -100,7 +104,7 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
           break;
         }
       }
-      onSketchChange?.(anyStroke ? mCanvas.toDataURL("image/png") : null);
+      onSketchChangeRef.current?.(anyStroke ? mCanvas.toDataURL("image/png") : null);
       return;
     }
 
@@ -121,12 +125,12 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       dst[i + 3] = 255;
     }
     if (!anyWhite) {
-      onMaskChange(null);
+      onMaskChangeRef.current(null);
       return;
     }
     bCtx.putImageData(outImg, 0, 0);
-    onMaskChange(bin.toDataURL("image/png"));
-  }, [onMaskChange, onSketchChange]);
+    onMaskChangeRef.current(bin.toDataURL("image/png"));
+  }, []);
 
   // Clear incompatible layer when switching between monochrome mask and RGB color sketch
   useEffect(() => {
@@ -140,9 +144,9 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
       maskCanvasRef.current.getContext("2d")?.clearRect(0, 0, w, h);
     }
     undoStackRef.current = [];
-    onMaskChange(null);
-    onSketchChange?.(null);
-  }, [canvasMode, onMaskChange, onSketchChange]);
+    onMaskChangeRef.current(null);
+    onSketchChangeRef.current?.(null);
+  }, [canvasMode]);
 
   const pushUndo = useCallback(() => {
     const { w, h } = dimRef.current;
@@ -239,12 +243,12 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
         mCtx?.clearRect(0, 0, w, h);
       }
       undoStackRef.current = [];
-      onMaskChange(null);
-      onSketchChange?.(null);
+      onMaskChangeRef.current(null);
+      onSketchChangeRef.current?.(null);
       requestAnimationFrame(() => fitToViewport(w, h));
     };
     im.src = backgroundUrl;
-  }, [backgroundUrl, fitToViewport, onMaskChange, onSketchChange]);
+  }, [backgroundUrl, fitToViewport]);
 
   useEffect(() => {
     const vp = viewportRef.current;
@@ -471,8 +475,8 @@ export const InpaintCanvas: React.FC<InpaintCanvasProps> = ({
     if (!imgDim.w) return;
     pushUndo();
     maskCanvasRef.current?.getContext("2d")?.clearRect(0, 0, imgDim.w, imgDim.h);
-    onMaskChange(null);
-    onSketchChange?.(null);
+    onMaskChangeRef.current(null);
+    onSketchChangeRef.current?.(null);
   };
 
   const toolItems = isColorSketch

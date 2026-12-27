@@ -48,9 +48,9 @@ BROWSER_SOURCES = [
     "New: img2img",
     "New: Extras",
     "New: Favorites",
+    "Legacy A1111: All",
     "Legacy A1111: txt2img",
     "Legacy A1111: img2img",
-    "Legacy A1111: All",
 ]
 
 

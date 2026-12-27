@@ -127,10 +127,10 @@ docker run --gpus all -p 7860:7860 \
 
 Switch presets at runtime from the left sidebar without restarting:
 
-- **`Exact-Fast` (Default)**: 1:1 AUTOMATIC1111 mathematical equivalence (`cuDNN/SDPA` + custom Triton fused kernels + shared-pool `CUDAGraph` + L2 cache persistence where supported).
-- **`Sage-Fast`**: Enables `SageAttention-2 INT8` (`sm_80+`) and `Late-CFG` tail delta reuse for visually lossless high-resolution acceleration.
-- **`Max-Turbo`**: Combines `SageAttention-2 INT8`, `Late-CFG`, `DeepCache` alternating feature reuse, and hardware `FP8` Transformer linears (`sm_89+`) for maximum throughput.
-- **`Reference-Eager`**: Unfused native PyTorch eager execution for baseline benchmarking and debugging.
+- **`Triton + CUDAGraph, Fast` (Default)**: Full-precision acceleration without quantization or step skipping (`cuDNN/SDPA` + custom Triton fused kernels + shared-pool `CUDAGraph` + L2 cache persistence where supported).
+- **`INT8 Attn + LateCFG, Turbo`**: Enables `SageAttention-2 INT8` (`sm_80+`) and `Late-CFG` tail delta reuse for high-throughput high-resolution generation.
+- **`DeepCache + FP8, Ultra`**: Combines `SageAttention-2 INT8`, `Late-CFG`, `DeepCache` alternating feature reuse, and hardware `FP8` Transformer linears (`sm_89+`) for maximum throughput.
+- **`Eager, Slow`**: Unfused native PyTorch op-by-op eager execution for baseline benchmarking and debugging.
 
 ---
 

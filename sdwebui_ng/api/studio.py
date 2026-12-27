@@ -38,32 +38,26 @@ from sdwebui_ng.ui.image_browser import BROWSER_SOURCES, ImageBrowserIndex
 THUMB_CACHE_DIR = WORKSPACE_ROOT / ".cache" / "thumbs"
 
 def _build_preset_specs() -> list[dict[str, str]]:
-    hw = get_hardware_profile()
-    l2_tag = " · L2 Cache" if hw.supports_l2_persistence else ""
-    cg_tag = " · CUDAGraph" if hw.allow_cudagraph else ""
-    triton_tag = "Triton" if hw.supports_triton_ops else "PyTorch"
-    attn_tag = "SageAttention INT8" if hw.supports_sage_int8 else "SDPA"
-    fp8_tag = " · FP8" if hw.supports_fp8_linear else ""
     return [
         {
             "id": "exact_fast",
-            "label": "Exact-Fast",
-            "subtitle": f"{triton_tag}{cg_tag}{l2_tag}",
+            "label": "Triton + CUDAGraph, Fast",
+            "subtitle": "Default full-precision · Fused kernels & static CUDAGraph",
         },
         {
             "id": "sage_fast",
-            "label": "Sage-Fast",
-            "subtitle": f"{attn_tag} · Late-CFG",
+            "label": "INT8 Attn + LateCFG, Turbo",
+            "subtitle": "Quantized high throughput · INT8 attention & tail CFG reuse",
         },
         {
             "id": "blackwell_turbo",
-            "label": "Max-Turbo",
-            "subtitle": f"{attn_tag} · Late-CFG · DeepCache{fp8_tag}",
+            "label": "DeepCache + FP8, Ultra",
+            "subtitle": "Maximum speed · Alternating DeepCache feature reuse & FP8 linears",
         },
         {
             "id": "reference_eager",
-            "label": "Reference-Eager",
-            "subtitle": "Unfused PyTorch Eager",
+            "label": "Eager, Slow",
+            "subtitle": "Unfused native baseline · Pure PyTorch op-by-op execution",
         },
     ]
 
@@ -704,14 +698,20 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         except Exception:
             return ""
 
-    def _find_latest_disk_infotext() -> tuple[str, str]:
+    def _find_latest_disk_infotext(mode: str | None = None) -> tuple[str, str]:
         pm = _pipe()
         exts = (".png", ".webp", ".jpg", ".jpeg")
+        if mode == "txt2img":
+            subdirs: tuple[str, ...] = ("txt2img-images",)
+        elif mode == "img2img":
+            subdirs = ("img2img-images",)
+        else:
+            subdirs = ("txt2img-images", "img2img-images")
 
-        # 1. Check new outputs directory first (txt2img & img2img)
+        # 1. Check new outputs directory first
         new_root = Path(pm.opts.outputs_dir)
         new_candidates: list[tuple[int, Path]] = []
-        for sub in ("txt2img-images", "img2img-images"):
+        for sub in subdirs:
             d = new_root / sub
             if not d.is_dir():
                 continue
@@ -734,7 +734,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         old_root = Path(pm.opts.legacy_outputs_dir)
         old_dirs: list[tuple[str, int, Path]] = []
         old_top_files: list[tuple[int, Path]] = []
-        for sub in ("txt2img-images", "img2img-images"):
+        for sub in subdirs:
             d = old_root / sub
             if not d.is_dir():
                 continue
@@ -788,15 +788,25 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         return "", ""
 
     @router.get("/last-params")
-    def studio_last_params() -> dict[str, Any]:
+    def studio_last_params(mode: str = Query("all")) -> dict[str, Any]:
         pm = _pipe()
-        raw_info = pm.last_infotext.strip()
-        filename = pm.last_image_name
-        if not raw_info:
-            raw_info, filename = _find_latest_disk_infotext()
-            if raw_info:
-                pm.last_infotext = raw_info
-                pm.last_image_name = filename
+        clean_mode = mode if mode in ("txt2img", "img2img") else None
+        if clean_mode is not None:
+            cached = pm.last_infotext_by_mode.get(clean_mode)
+            raw_info = cached[0].strip() if cached else ""
+            filename = cached[1] if cached else ""
+            if not raw_info:
+                raw_info, filename = _find_latest_disk_infotext(clean_mode)
+                if raw_info:
+                    pm.last_infotext_by_mode[clean_mode] = (raw_info, filename)
+        else:
+            raw_info = pm.last_infotext.strip()
+            filename = pm.last_image_name
+            if not raw_info:
+                raw_info, filename = _find_latest_disk_infotext(None)
+                if raw_info:
+                    pm.last_infotext = raw_info
+                    pm.last_image_name = filename
         if not raw_info:
             return {"found": False, "filename": "", "raw_infotext": "", "parsed": {}}
 
@@ -825,7 +835,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
 
     @router.get("/gallery")
     def studio_gallery(
-        source: str = Query("New: All"),
+        source: str = Query("New: txt2img"),
         q: str = Query(""),
         sort: str = Query("Newest First"),
         page: int = Query(1, ge=1),

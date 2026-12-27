@@ -160,13 +160,35 @@ export function applyParsedToTxt2Img(
   return next;
 }
 
+export function snapTo8(n: number): number {
+  return Math.min(8192, Math.max(64, Math.round(n / 8) * 8));
+}
+
+export function looksLikeGenerationParams(text: string): boolean {
+  if (!text || text.length < 10) return false;
+  if (/(?:^|\n|\s)Negative prompt:\s*/i.test(text)) return true;
+  if (/(?:^|\n|\s)Steps:\s*\d+\b/i.test(text)) return true;
+  let hits = 0;
+  for (const re of [
+    /\bSampler:\s*\S/i,
+    /\bCFG scale:\s*[\d.]/i,
+    /\bSeed:\s*-?\d/i,
+    /\bSize:\s*\d+x\d+/i,
+    /\bModel(?: hash)?:\s*\S/i,
+  ]) {
+    if (re.test(text)) hits += 1;
+  }
+  return hits >= 2;
+}
+
 export function applyParsedToImg2Img(
   d: Record<string, any>,
   prev: Img2ImgState,
   boot: BootstrapData | null,
-  opts?: { includeSeed?: boolean }
+  opts?: { includeSeed?: boolean; preserveSize?: boolean }
 ): Img2ImgState {
   const includeSeed = opts?.includeSeed !== false;
+  const preserveSize = opts?.preserveSize === true;
   const next = { ...prev };
   if ("Prompt" in d && (d.Prompt !== "" || "Steps" in d || "Negative prompt" in d)) {
     next.prompt = String(d.Prompt ?? "");
@@ -182,8 +204,22 @@ export function applyParsedToImg2Img(
   if (typeof d["CFG scale"] === "number") next.cfg_scale = d["CFG scale"];
   if (typeof d["Denoising strength"] === "number") next.denoising_strength = d["Denoising strength"];
   if (includeSeed && typeof d.Seed === "number") next.seed = d.Seed;
-  if (typeof d["Size-1"] === "number") next.width = d["Size-1"];
-  if (typeof d["Size-2"] === "number") next.height = d["Size-2"];
+  if (!preserveSize) {
+    let w = typeof d["Size-1"] === "number" ? d["Size-1"] : undefined;
+    let h = typeof d["Size-2"] === "number" ? d["Size-2"] : undefined;
+    if (typeof d["Hires resize-1"] === "number" && d["Hires resize-1"] > 0) {
+      w = d["Hires resize-1"];
+    } else if (w && typeof d["Hires upscale"] === "number" && d["Hires upscale"] > 1) {
+      w = snapTo8(w * d["Hires upscale"]);
+    }
+    if (typeof d["Hires resize-2"] === "number" && d["Hires resize-2"] > 0) {
+      h = d["Hires resize-2"];
+    } else if (h && typeof d["Hires upscale"] === "number" && d["Hires upscale"] > 1) {
+      h = snapTo8(h * d["Hires upscale"]);
+    }
+    if (typeof w === "number") next.width = snapTo8(w);
+    if (typeof h === "number") next.height = snapTo8(h);
+  }
   if (typeof d["Clip skip"] === "number") next.clip_skip = d["Clip skip"];
   return next;
 }

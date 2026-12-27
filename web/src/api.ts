@@ -124,13 +124,13 @@ export const studioApi = {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
-  lastParams: () =>
+  lastParams: (mode: "txt2img" | "img2img" = "txt2img") =>
     jsonReq<{
       found: boolean;
       filename: string;
       raw_infotext: string;
       parsed: Record<string, any>;
-    }>("/api/studio/last-params"),
+    }>(`/api/studio/last-params?mode=${encodeURIComponent(mode)}`),
   inspectPng: (image: string) =>
     jsonReq<{
       found: boolean;

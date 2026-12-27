@@ -32,6 +32,38 @@ interface GalleryViewProps {
   onToast: (msg: string) => void;
 }
 
+function formatGallerySourceLabel(
+  src: string,
+  t: (zh: string, en: string) => string
+): string {
+  switch (src) {
+    case "New: All":
+      return t("所有", "All");
+    case "New: txt2img":
+      return t("文生图", "txt2img");
+    case "New: img2img":
+      return t("图生图 · 重绘", "img2img · Inpaint");
+    case "New: Extras":
+      return t("超分放大", "Upscale");
+    case "New: Favorites":
+    case "New: Favorites ⭐":
+      return t("收藏", "Favorites");
+    case "Legacy A1111: All":
+      return t("旧：所有", "Legacy: All");
+    case "Legacy A1111: txt2img":
+      return t("旧：文生图", "Legacy: txt2img");
+    case "Legacy A1111: img2img":
+      return t("旧：图生图 · 重绘", "Legacy: img2img · Inpaint");
+    default:
+      if (src.startsWith("New: ")) return src.slice(5);
+      if (src.startsWith("Legacy A1111: ")) {
+        const rest = src.slice("Legacy A1111: ".length);
+        return t(`旧：${rest}`, `Legacy: ${rest}`);
+      }
+      return src;
+  }
+}
+
 export const GalleryView: React.FC<GalleryViewProps> = ({
   sources,
   onOpenLightbox,
@@ -42,7 +74,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onToast,
 }) => {
   const { t } = useI18n();
-  const [source, setSource] = useState("New: All");
+  const [source, setSource] = useState("New: txt2img");
   const [query, setQuery] = useState("");
   const [committedQuery, setCommittedQuery] = useState("");
   const [sort, setSort] = useState("Newest First");
@@ -195,7 +227,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       <div className="flex-shrink-0 pb-3 border-b border-[#eef0f4] dark:border-white/8 space-y-2.5">
         {/* Source Selector Pills */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          {(sources.length ? sources : ["New: All"]).map((src) => (
+          {(sources.length ? sources : ["New: All", "New: txt2img"]).map((src) => (
             <button
               key={src}
               type="button"
@@ -203,13 +235,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 setSource(src);
                 setPage(1);
               }}
-              className={`flex-shrink-0 h-7.5 px-3 rounded-full text-xs font-medium transition ${
+              className={`flex-shrink-0 h-7.5 px-3 rounded-full text-xs font-medium transition cursor-pointer ${
                 source === src
                   ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
                   : "bg-[#f5f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70"
               }`}
             >
-              {src}
+              {formatGallerySourceLabel(src, t)}
             </button>
           ))}
         </div>
@@ -345,7 +377,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
               {/* Bottom Pagination Bar for Long Pages */}
               <div className="mt-6 flex items-center justify-between text-xs text-gray-400">
-                <span>{summary}</span>
+                <span>
+                  {summary.replace(`(${source})`, `(${formatGallerySourceLabel(source, t)})`)}
+                </span>
                 {totalPages > 1 && (
                   <div className="flex items-center gap-1.5">
                     <button

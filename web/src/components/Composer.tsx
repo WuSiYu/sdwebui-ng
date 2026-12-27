@@ -7,8 +7,8 @@ import {
   ImageUp,
   Plus,
   RotateCcw,
+  Scan,
   Shuffle,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -16,8 +16,13 @@ import {
 } from "lucide-react";
 import type { BootstrapData, Img2ImgState, Txt2ImgState } from "../types";
 import { useI18n } from "../i18n";
-import { adjustPromptWeightOnTextarea } from "../utils/prompt";
+import {
+  adjustPromptWeightOnTextarea,
+  looksLikeGenerationParams,
+  snapTo8,
+} from "../utils/prompt";
 import { BatchCountSelector } from "./BatchCountSelector";
+import { ResolutionInput } from "./ResolutionInput";
 
 const SIZE_PRESETS = [
   { label: "1024 × 1536", tag: "2:3", w: 1024, h: 1536 },
@@ -35,12 +40,13 @@ interface ComposerProps {
   onChange: (patch: Partial<Txt2ImgState & Img2ImgState>) => void;
   boot: BootstrapData | null;
   lastSeed: number;
+  naturalSize?: { w: number; h: number };
   isGenerating: boolean;
   stoppingAfterCurrent?: boolean;
   onGenerate: () => void;
   onInterrupt: () => void;
   onImportPngFile: (file: File) => void;
-  onParseText: () => void;
+  onAutoParsePaste: (rawText: string, fallbackInsert: () => void) => void;
   onLoadLastParams: () => void;
 }
 
@@ -57,12 +63,13 @@ export const Composer: React.FC<ComposerProps> = ({
   onChange,
   boot,
   lastSeed,
+  naturalSize,
   isGenerating,
   stoppingAfterCurrent = false,
   onGenerate,
   onInterrupt,
   onImportPngFile,
-  onParseText,
+  onAutoParsePaste,
   onLoadLastParams,
 }) => {
   const { t } = useI18n();
@@ -129,6 +136,38 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const t2i = state as Txt2ImgState;
   const i2i = state as Img2ImgState;
+  const hasNativeSize = mode === "img2img" && Boolean(naturalSize && naturalSize.w > 0 && naturalSize.h > 0);
+  const nativeW = hasNativeSize && naturalSize ? snapTo8(naturalSize.w) : 0;
+  const nativeH = hasNativeSize && naturalSize ? snapTo8(naturalSize.h) : 0;
+  const isNativeActive = hasNativeSize && state.width === nativeW && state.height === nativeH;
+
+  const handlePromptPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const plain = e.clipboardData?.getData("text/plain") || "";
+    if (!plain.trim()) {
+      const imgFile = Array.from(e.clipboardData?.files || []).find((f) =>
+        f.type.startsWith("image/")
+      );
+      if (imgFile) {
+        e.preventDefault();
+        onImportPngFile(imgFile);
+      }
+      return;
+    }
+    if (!looksLikeGenerationParams(plain)) {
+      return;
+    }
+    e.preventDefault();
+    const el = e.currentTarget;
+    const selStart = el.selectionStart ?? state.prompt.length;
+    const selEnd = el.selectionEnd ?? state.prompt.length;
+    const curVal = state.prompt;
+    const fallbackInsert = () => {
+      const merged = curVal.slice(0, selStart) + plain + curVal.slice(selEnd);
+      onChange({ prompt: merged });
+    };
+    onAutoParsePaste(plain, fallbackInsert);
+  };
+
   const loras = (boot?.loras || []).filter((l) =>
     l.toLowerCase().includes(loraFilter.trim().toLowerCase())
   );
@@ -200,16 +239,6 @@ export const Composer: React.FC<ComposerProps> = ({
           <span>{t("导图", "Import PNG")}</span>
         </button>
 
-        <button
-          type="button"
-          onClick={onParseText}
-          title={t("解析参数文本", "Parse generation parameters")}
-          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          <span>{t("解析", "Parse")}</span>
-        </button>
-
         {(state.prompt || state.negative_prompt) && (
           <button
             type="button"
@@ -222,6 +251,19 @@ export const Composer: React.FC<ComposerProps> = ({
         )}
 
         <span className="h-3.5 w-px bg-gray-200 dark:bg-white/10 mx-0.5 hidden sm:inline-block" />
+
+        <button
+          type="button"
+          onClick={() => setOpenPop((p) => (p === "batch" ? null : "batch"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "batch" || state.batch_count > 1
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+          }`}
+        >
+          <span>{t(`数量：${state.batch_count}`, `Count: ${state.batch_count}`)}</span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
 
         <button
           type="button"
@@ -249,20 +291,8 @@ export const Composer: React.FC<ComposerProps> = ({
         >
           <span>
             {state.sampler_name} · {state.steps} · CFG {state.cfg_scale}
+            {mode === "img2img" ? ` · ${t("重绘", "Denoise")} ${i2i.denoising_strength}` : ""}
           </span>
-          <ChevronDown className="w-3 h-3 opacity-65" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setOpenPop((p) => (p === "batch" ? null : "batch"))}
-          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
-            openPop === "batch" || state.batch_count > 1
-              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
-              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
-          }`}
-        >
-          <span>×{state.batch_count}</span>
           <ChevronDown className="w-3 h-3 opacity-65" />
         </button>
 
@@ -369,6 +399,32 @@ export const Composer: React.FC<ComposerProps> = ({
           {openPop === "size" && (
             <div className="space-y-3">
               <div className="flex flex-wrap gap-1.5">
+                {mode === "img2img" && (
+                  <button
+                    type="button"
+                    disabled={!hasNativeSize}
+                    onClick={() => {
+                      if (hasNativeSize) {
+                        onChange({ width: nativeW, height: nativeH });
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-left transition ${
+                      !hasNativeSize
+                        ? "bg-gray-100/70 dark:bg-white/4 border-dashed border-gray-200 dark:border-white/10 text-gray-400 dark:text-gray-500 cursor-not-allowed"
+                        : isNativeActive
+                        ? "bg-[#eef3fe] dark:bg-blue-500/20 border-[#1a73e8]/40 text-[#1967d2] dark:text-blue-300 font-semibold cursor-pointer"
+                        : "bg-white dark:bg-[#141720] border-gray-200 dark:border-white/10 text-gray-700 dark:text-gray-200 hover:bg-gray-50 cursor-pointer"
+                    }`}
+                  >
+                    <Scan className="w-3.5 h-3.5" />
+                    <span>{t("原生分辨率", "Native")}</span>
+                    {hasNativeSize && (
+                      <span className="font-mono text-[11px] opacity-75">
+                        {nativeW}×{nativeH}
+                      </span>
+                    )}
+                  </button>
+                )}
                 {SIZE_PRESETS.map((pr) => {
                   const active = state.width === pr.w && state.height === pr.h;
                   return (
@@ -398,35 +454,45 @@ export const Composer: React.FC<ComposerProps> = ({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <div className="flex justify-between mb-1 text-gray-500">
+                  <div className="flex items-center justify-between mb-1.5 text-gray-500">
                     <span>{t("宽度", "Width")}</span>
-                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
-                      {state.width}px
-                    </span>
+                    <ResolutionInput
+                      value={state.width}
+                      min={64}
+                      max={8192}
+                      step={8}
+                      ariaLabel={t("宽度", "Width")}
+                      onChange={(w) => onChange({ width: w })}
+                    />
                   </div>
                   <input
                     type="range"
                     min={256}
-                    max={3072}
+                    max={4096}
                     step={8}
-                    value={state.width}
+                    value={Math.min(4096, Math.max(256, state.width))}
                     onChange={(e) => onChange({ width: Number(e.target.value) })}
                     className="agy-range w-full"
                   />
                 </div>
                 <div>
-                  <div className="flex justify-between mb-1 text-gray-500">
+                  <div className="flex items-center justify-between mb-1.5 text-gray-500">
                     <span>{t("高度", "Height")}</span>
-                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
-                      {state.height}px
-                    </span>
+                    <ResolutionInput
+                      value={state.height}
+                      min={64}
+                      max={8192}
+                      step={8}
+                      ariaLabel={t("高度", "Height")}
+                      onChange={(h) => onChange({ height: h })}
+                    />
                   </div>
                   <input
                     type="range"
                     min={256}
-                    max={3072}
+                    max={4096}
                     step={8}
-                    value={state.height}
+                    value={Math.min(4096, Math.max(256, state.height))}
                     onChange={(e) => onChange({ height: Number(e.target.value) })}
                     className="agy-range w-full"
                   />
@@ -579,15 +645,53 @@ export const Composer: React.FC<ComposerProps> = ({
 
           {openPop === "hires" && mode === "txt2img" && (
             <div className="space-y-3">
-              <label className="inline-flex items-center gap-2 font-medium text-gray-800 dark:text-gray-100 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={t2i.enable_hr}
-                  onChange={(e) => onChange({ enable_hr: e.target.checked })}
-                  className="rounded accent-[#1a73e8]"
-                />
-                <span>{t("启用高清修复", "Enable Hires. fix")}</span>
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 font-medium text-gray-800 dark:text-gray-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={t2i.enable_hr}
+                    onChange={(e) => onChange({ enable_hr: e.target.checked })}
+                    className="rounded accent-[#1a73e8]"
+                  />
+                  <span>{t("启用高清修复", "Enable Hires. fix")}</span>
+                </label>
+
+                <div className="flex items-center gap-1.5 text-[11.5px] text-gray-500">
+                  <span>{t("目标分辨率", "Target size")}</span>
+                  <ResolutionInput
+                    value={t2i.hr_resize_x}
+                    allowZero
+                    min={64}
+                    max={8192}
+                    step={8}
+                    placeholder={String(snapTo8(t2i.width * t2i.hr_scale))}
+                    suffix=""
+                    ariaLabel={t("高清目标宽度", "Hires target width")}
+                    onChange={(w) => onChange({ hr_resize_x: w })}
+                  />
+                  <span className="text-gray-400">×</span>
+                  <ResolutionInput
+                    value={t2i.hr_resize_y}
+                    allowZero
+                    min={64}
+                    max={8192}
+                    step={8}
+                    placeholder={String(snapTo8(t2i.height * t2i.hr_scale))}
+                    suffix="px"
+                    ariaLabel={t("高清目标高度", "Hires target height")}
+                    onChange={(h) => onChange({ hr_resize_y: h })}
+                  />
+                  {(t2i.hr_resize_x > 0 || t2i.hr_resize_y > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => onChange({ hr_resize_x: 0, hr_resize_y: 0 })}
+                      className="px-1.5 py-0.5 rounded bg-gray-200/70 dark:bg-white/10 text-[11px] text-gray-600 dark:text-gray-300 hover:text-gray-900 cursor-pointer"
+                    >
+                      {t("按倍率", "Auto")}
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-gray-500 mb-1">{t("放大算法", "Upscaler")}</label>
@@ -598,18 +702,30 @@ export const Composer: React.FC<ComposerProps> = ({
                   >
                     {(boot?.upscalers || ["Latent"]).map((u) => (
                       <option key={u} value={u}>
-                        {u}
+                        {u === "SwinIR_4x.v2" ? "SwinIR v2" : u}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <div className="flex justify-between mb-1 text-gray-500">
-                    <span>
-                      {t("倍率", "Scale")} ({t2i.hr_scale}×)
-                    </span>
-                    <span className="font-mono">
-                      {Math.round(t2i.width * t2i.hr_scale)}×{Math.round(t2i.height * t2i.hr_scale)}
+                  <div className="flex items-center justify-between mb-1 text-gray-500">
+                    <span>{t("倍率", "Scale")}</span>
+                    <span className="inline-flex items-center rounded-md bg-white dark:bg-[#141720] border border-gray-200 dark:border-white/12 px-1.5 h-6">
+                      <input
+                        type="number"
+                        min={1}
+                        max={4}
+                        step={0.05}
+                        value={t2i.hr_scale}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v) && v >= 1 && v <= 8) {
+                            onChange({ hr_scale: v });
+                          }
+                        }}
+                        className="w-12 bg-transparent text-right font-mono font-semibold text-xs text-gray-800 dark:text-gray-100 outline-none"
+                      />
+                      <span className="ml-0.5 text-[11px] font-mono text-gray-400">×</span>
                     </span>
                   </div>
                   <input
@@ -617,7 +733,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     min={1}
                     max={4}
                     step={0.05}
-                    value={t2i.hr_scale}
+                    value={Math.min(4, Math.max(1, t2i.hr_scale))}
                     onChange={(e) => onChange({ hr_scale: Number(e.target.value) })}
                     className="agy-range w-full"
                   />
@@ -688,14 +804,18 @@ export const Composer: React.FC<ComposerProps> = ({
         </div>
       )}
 
-      {/* Auto-Expanding Positive Prompt */}
+      {/* Auto-Expanding Positive Prompt (auto-recognizes pasted A1111 parameters or PNG image) */}
       <textarea
         ref={posRef}
         rows={4}
         value={state.prompt}
         onChange={(e) => onChange({ prompt: e.target.value })}
+        onPaste={handlePromptPaste}
         onKeyDown={(e) => handleKeyDown(e, "prompt")}
-        placeholder={t("正向提示词...", "Positive prompt...")}
+        placeholder={t(
+          "正向提示词（可直接粘贴整段生成参数或 PNG 图片自动识别）...",
+          "Positive prompt (paste full generation parameters or a PNG image to auto-parse)..."
+        )}
         className="w-full min-h-[104px] max-h-[440px] overflow-y-auto bg-transparent resize-none border-0 outline-none text-[14.5px] leading-relaxed text-[#111827] dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500"
       />
 
