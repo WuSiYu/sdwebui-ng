@@ -208,7 +208,7 @@ class ImageBrowserIndex:
         _fav, msg = self.toggle_favorite(filepath)
         return msg
 
-    def delete_image(self, filepath: str) -> str:
+    def delete_image(self, filepath: str, also_delete_favorite: bool = False) -> str:
         target = Path(filepath)
         if not target.exists():
             return "File no longer exists."
@@ -217,10 +217,11 @@ class ImageBrowserIndex:
         if new_root not in target.resolve().parents:
             return "Read-only protection: legacy outputs directory cannot be deleted."
         target.unlink()
-        fav_copy = self._favorites_dir() / target.name
-        if fav_copy.is_file() and fav_copy.resolve() != target.resolve():
-            try:
-                fav_copy.unlink()
-            except OSError:
-                pass
+        if also_delete_favorite:
+            fav_copy = self._favorites_dir() / target.name
+            if fav_copy.is_file() and fav_copy.resolve() != target.resolve():
+                try:
+                    fav_copy.unlink()
+                except OSError:
+                    pass
         return f"Deleted: {target.name}"

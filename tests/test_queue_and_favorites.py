@@ -76,10 +76,19 @@ class TestQueueAndFavorites(unittest.TestCase):
             # Original image in txt2img-images must remain untouched!
             self.assertTrue(img_path.is_file())
 
-            # 3. Re-favorite, then delete original image -> both original and favorites copy must be deleted cleanly
+            # 3. Re-favorite, then delete original image with default (`also_delete_favorite=False`)
+            # -> original is deleted, while favorites copy MUST be preserved!
             ib.toggle_favorite(str(img_path))
             self.assertTrue(fav_copy.is_file())
             ib.delete_image(str(img_path))
+            self.assertFalse(img_path.exists())
+            self.assertTrue(fav_copy.is_file())
+
+            # 4. Recreate original image, delete with `also_delete_favorite=True`
+            # -> BOTH original and favorites copy must be deleted!
+            Image.new("RGB", (32, 32), (10, 20, 30)).save(img_path)
+            self.assertTrue(ib.is_favorite(img_path))
+            ib.delete_image(str(img_path), also_delete_favorite=True)
             self.assertFalse(img_path.exists())
             self.assertFalse(fav_copy.exists())
 

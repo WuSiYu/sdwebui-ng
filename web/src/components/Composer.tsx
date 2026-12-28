@@ -282,6 +282,27 @@ export const Composer: React.FC<ComposerProps> = ({
 
         <span className="h-3.5 w-px bg-gray-200 dark:bg-white/10 mx-0.5 hidden sm:inline-block" />
 
+        {/* Parameters toggle comes first among parameter pills when top mobile header (<640px) is hidden (`sm:inline-flex`) */}
+        {onToggleParams && (
+          <button
+            type="button"
+            onClick={onToggleParams}
+            title={
+              paramsOpen
+                ? t("收起右侧参数栏", "Close right parameters panel")
+                : t("展开右侧参数栏", "Open right parameters panel")
+            }
+            className={`hidden sm:inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+              paramsOpen
+                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                : "bg-[#f4f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70 dark:hover:bg-white/10"
+            }`}
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+            <span>{t("参数栏", "Parameters")}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setOpenPop((p) => (p === "size" ? null : "size"))}
@@ -355,27 +376,6 @@ export const Composer: React.FC<ComposerProps> = ({
           <span>LoRA</span>
           <ChevronDown className="w-3 h-3 opacity-65" />
         </button>
-
-        {/* Only show Parameters toggle here when top mobile header (<640px) is hidden (`sm:inline-flex`) */}
-        {onToggleParams && (
-          <button
-            type="button"
-            onClick={onToggleParams}
-            title={
-              paramsOpen
-                ? t("收起右侧参数栏", "Close right parameters panel")
-                : t("展开右侧参数栏", "Open right parameters panel")
-            }
-            className={`hidden sm:inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
-              paramsOpen
-                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
-                : "bg-[#f4f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70 dark:hover:bg-white/10"
-            }`}
-          >
-            <PanelRight className="w-3.5 h-3.5" />
-            <span>{t("参数栏", "Parameters")}</span>
-          </button>
-        )}
 
         {/* Right-Aligned Action Group: Batch Count (xN) Tight Next to Queue / Stop / Generate */}
         <div className="ml-auto flex items-center gap-1.5 flex-shrink-0">

@@ -92,6 +92,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<GalleryItem | null>(null);
+  const [alsoDeleteFav, setAlsoDeleteFav] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
   const [hoverZone, setHoverZone] = useState<"left" | "middle" | "right">("middle");
@@ -113,6 +114,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
   useEffect(() => {
     if (!confirmDeleteItem) return;
+    setAlsoDeleteFav(false);
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -264,9 +266,14 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   const executeConfirmedDelete = async () => {
     if (!confirmDeleteItem || deleting) return;
     const target = confirmDeleteItem;
+    const isTargetInFavDir = target.path.replace(/\\/g, "/").includes("/favorites/");
+    const shouldRemoveFav = target.is_favorite && !isTargetInFavDir ? alsoDeleteFav : false;
     setDeleting(true);
     try {
-      const res = await studioApi.deleteImage(target.path);
+      const res = await studioApi.deleteImage(target.path, shouldRemoveFav);
+      if (isTargetInFavDir || shouldRemoveFav) {
+        onFavoriteToggled?.(target.filename, false);
+      }
       setConfirmDeleteItem(null);
       onToast(res.message);
       fetchPage();
@@ -342,6 +349,21 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 </p>
               </div>
             </div>
+            {confirmDeleteItem.is_favorite &&
+              !confirmDeleteItem.path.replace(/\\/g, "/").includes("/favorites/") && (
+                <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-50/75 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/25 text-amber-900 dark:text-amber-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={alsoDeleteFav}
+                    disabled={deleting}
+                    onChange={(e) => setAlsoDeleteFav(e.target.checked)}
+                    className="rounded accent-[#1a73e8] flex-shrink-0"
+                  />
+                  <span>
+                    {t("连带删除收藏中的图片", "Also delete copy in Favorites")}
+                  </span>
+                </label>
+              )}
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"

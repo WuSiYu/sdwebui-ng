@@ -211,6 +211,7 @@ class PresetSwitchRequest(BaseModel):
 
 class GalleryActionRequest(BaseModel):
     path: str
+    also_delete_favorite: bool = False
 
 
 class StudioQueueEnqueueRequest(BaseModel):
@@ -989,7 +990,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     @router.post("/gallery/delete")
     def studio_gallery_delete(req: GalleryActionRequest) -> dict[str, str]:
         vp = _validate_image_path(req.path)
-        msg = _browser().delete_image(str(vp))
+        msg = _browser().delete_image(str(vp), also_delete_favorite=req.also_delete_favorite)
         return {"message": msg}
 
     @router.get("/file")

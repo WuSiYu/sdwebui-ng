@@ -202,9 +202,11 @@ export const studioApi = {
         body: JSON.stringify({ path }),
       }
     ),
-  deleteImage: (path: string) =>
+  deleteImage: (path: string, also_delete_favorite?: boolean) =>
     jsonReq<{ message: string }>("/api/studio/gallery/delete", {
       method: "POST",
-      body: JSON.stringify({ path }),
+      body: JSON.stringify(
+        also_delete_favorite === undefined ? { path } : { path, also_delete_favorite }
+      ),
     }),
 };
