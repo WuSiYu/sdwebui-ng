@@ -100,17 +100,30 @@ class ImageBrowserIndex:
         Returns `(gallery_items, file_paths, summary_label, clamped_page, total_pages)`.
         """
         dirs = self._source_dirs(source)
-        entries: list[tuple[Path, float]] = []
+        fav_dir = (Path(self.opts.outputs_dir) / "favorites").resolve()
+        non_fav_names: set[str] = set()
+        raw_entries: list[tuple[Path, float, bool]] = []
         for d in dirs:
+            is_fav_root = d.resolve() == fav_dir
             for root, _subdirs, files in os.walk(d):
                 root_p = Path(root)
                 for fn in files:
                     if fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
                         fp = root_p / fn
                         try:
-                            entries.append((fp, fp.stat().st_mtime))
+                            mt = fp.stat().st_mtime
                         except OSError:
                             continue
+                        if not is_fav_root:
+                            non_fav_names.add(fn)
+                        raw_entries.append((fp, mt, is_fav_root))
+
+        # In "New: All", avoid showing duplicate copy from favorites/ when original exists in txt2img/img2img/extras
+        entries: list[tuple[Path, float]] = [
+            (fp, mt)
+            for fp, mt, is_fav_root in raw_entries
+            if not (source == "New: All" and is_fav_root and fp.name in non_fav_names)
+        ]
 
         if sort_by == "Oldest First":
             entries.sort(key=lambda x: x[1])
@@ -168,15 +181,32 @@ class ImageBrowserIndex:
                 )
         return "\n\n".join(lines), info, parsed
 
-    def copy_to_favorites(self, filepath: str) -> str:
+    def _favorites_dir(self) -> Path:
+        return Path(self.opts.outputs_dir) / "favorites"
+
+    def is_favorite(self, filepath: str | Path) -> bool:
+        name = Path(filepath).name
+        if not name:
+            return False
+        return (self._favorites_dir() / name).is_file()
+
+    def toggle_favorite(self, filepath: str) -> tuple[bool, str]:
+        """Toggles favorite state cleanly without SameFileError when called on an item inside `favorites/`."""
         src = Path(filepath)
-        if not src.exists():
-            return "Source image does not exist."
-        fav_dir = Path(self.opts.outputs_dir) / "favorites"
-        fav_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        fav_dir = self._favorites_dir()
         dst = fav_dir / src.name
+        if dst.is_file():
+            dst.unlink()
+            return False, f"Removed from Favorites: {dst.name}"
+        if not src.is_file():
+            return False, "Source image does not exist."
+        fav_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         shutil.copy2(src, dst)
-        return f"Saved to Favorites: {dst.name}"
+        return True, f"Saved to Favorites: {dst.name}"
+
+    def copy_to_favorites(self, filepath: str) -> str:
+        _fav, msg = self.toggle_favorite(filepath)
+        return msg
 
     def delete_image(self, filepath: str) -> str:
         target = Path(filepath)

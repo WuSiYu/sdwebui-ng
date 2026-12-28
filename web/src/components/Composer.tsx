@@ -5,6 +5,8 @@ import {
   ChevronDown,
   History,
   ImageUp,
+  ListPlus,
+  PanelRight,
   Plus,
   RotateCcw,
   Scan,
@@ -14,7 +16,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { BootstrapData, Img2ImgState, Txt2ImgState } from "../types";
+import type {
+  BootstrapData,
+  Img2ImgState,
+  QueueTaskSummary,
+  Txt2ImgState,
+} from "../types";
 import { useI18n } from "../i18n";
 import {
   adjustPromptWeightOnTextarea,
@@ -43,7 +50,13 @@ interface ComposerProps {
   naturalSize?: { w: number; h: number };
   isGenerating: boolean;
   stoppingAfterCurrent?: boolean;
+  queuedTasks?: QueueTaskSummary[];
+  paramsOpen?: boolean;
+  onToggleParams?: () => void;
   onGenerate: () => void;
+  onEnqueue: () => void;
+  onCancelQueueTask?: (taskId: number) => void;
+  onClearQueue?: () => void;
   onInterrupt: () => void;
   onImportPngFile: (file: File) => void;
   onAutoParsePaste: (rawText: string, fallbackInsert: () => void) => void;
@@ -66,7 +79,13 @@ export const Composer: React.FC<ComposerProps> = ({
   naturalSize,
   isGenerating,
   stoppingAfterCurrent = false,
+  queuedTasks = [],
+  paramsOpen = false,
+  onToggleParams,
   onGenerate,
+  onEnqueue,
+  onCancelQueueTask,
+  onClearQueue,
   onInterrupt,
   onImportPngFile,
   onAutoParsePaste,
@@ -102,7 +121,17 @@ export const Composer: React.FC<ComposerProps> = ({
 
   useEffect(() => {
     window.addEventListener("resize", syncHeights);
-    return () => window.removeEventListener("resize", syncHeights);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && wrapRef.current) {
+      ro = new ResizeObserver(() => {
+        syncHeights();
+      });
+      ro.observe(wrapRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", syncHeights);
+      ro?.disconnect();
+    };
   }, [syncHeights]);
 
   useEffect(() => {
@@ -122,7 +151,8 @@ export const Composer: React.FC<ComposerProps> = ({
   ) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
-      if (!isGenerating) onGenerate();
+      if (isGenerating) onEnqueue();
+      else onGenerate();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
@@ -254,19 +284,6 @@ export const Composer: React.FC<ComposerProps> = ({
 
         <button
           type="button"
-          onClick={() => setOpenPop((p) => (p === "batch" ? null : "batch"))}
-          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
-            openPop === "batch" || state.batch_count > 1
-              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
-              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
-          }`}
-        >
-          <span>{t(`数量：${state.batch_count}`, `Count: ${state.batch_count}`)}</span>
-          <ChevronDown className="w-3 h-3 opacity-65" />
-        </button>
-
-        <button
-          type="button"
           onClick={() => setOpenPop((p) => (p === "size" ? null : "size"))}
           className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
             openPop === "size"
@@ -339,33 +356,85 @@ export const Composer: React.FC<ComposerProps> = ({
           <ChevronDown className="w-3 h-3 opacity-65" />
         </button>
 
-        {/* Primary Action Button sits directly in the same single flex-wrap flow */}
-        <div className="ml-auto flex-shrink-0">
+        {onToggleParams && (
+          <button
+            type="button"
+            onClick={onToggleParams}
+            title={
+              paramsOpen
+                ? t("收起右侧参数栏", "Close right parameters panel")
+                : t("展开右侧参数栏", "Open right parameters panel")
+            }
+            className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+              paramsOpen
+                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                : "bg-[#f4f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70 dark:hover:bg-white/10"
+            }`}
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+            <span>{t("参数栏", "Params")}</span>
+          </button>
+        )}
+
+        {/* Right-Aligned Action Group: Batch Count (xN) Tight Next to Queue / Stop / Generate */}
+        <div className="ml-auto flex items-center gap-1.5 flex-shrink-0">
+          <button
+            type="button"
+            onClick={() => setOpenPop((p) => (p === "batch" ? null : "batch"))}
+            title={t("生成张数", "Batch count")}
+            className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-full font-mono text-xs font-semibold transition cursor-pointer ${
+              openPop === "batch" || state.batch_count > 1
+                ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+                : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+            }`}
+          >
+            <span>x{state.batch_count}</span>
+            <ChevronDown className="w-3 h-3 opacity-65" />
+          </button>
+
           {isGenerating ? (
-            <button
-              type="button"
-              onClick={onInterrupt}
-              title={
-                stoppingAfterCurrent
-                  ? t("再次点击立即中断当前图片", "Click again to abort current image immediately")
-                  : t(
-                      "点击后等待当前图片完成即停止；点第二下立即中断",
-                      "Click once to stop after current image; click twice to abort now"
-                    )
-              }
-              className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-white text-xs font-semibold shadow-sm transition cursor-pointer ${
-                stoppingAfterCurrent
-                  ? "bg-red-600 hover:bg-red-700 animate-pulse"
-                  : "bg-amber-500 hover:bg-amber-600 dark:bg-amber-600 dark:hover:bg-amber-500"
-              }`}
-            >
-              <Square className="w-3 h-3 fill-current" />
-              <span>
-                {stoppingAfterCurrent
-                  ? t("立即停止", "Stop Now")
-                  : t("停止", "Stop")}
-              </span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onEnqueue}
+                title={t(
+                  "不中断当前任务，将当前参数加入生成队列 (Ctrl+Enter)",
+                  "Add current parameters to generation queue without interrupting (Ctrl+Enter)"
+                )}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] dark:bg-[#3b82f6] dark:hover:bg-[#2563eb] text-white text-xs font-semibold shadow-2xs transition cursor-pointer"
+              >
+                <ListPlus className="w-3.5 h-3.5" />
+                <span>
+                  {t("队列", "Queue")}
+                  {queuedTasks.length > 0 ? ` (${queuedTasks.length})` : ""}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onInterrupt}
+                title={
+                  stoppingAfterCurrent
+                    ? t("再次点击立即中断当前图片", "Click again to abort current image immediately")
+                    : t(
+                        "点击后等待当前图片完成即停止；点第二下立即中断",
+                        "Click once to stop after current image; click twice to abort now"
+                      )
+                }
+                className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-white text-xs font-semibold shadow-sm transition cursor-pointer ${
+                  stoppingAfterCurrent
+                    ? "bg-red-600 hover:bg-red-700 animate-pulse"
+                    : "bg-amber-500 hover:bg-amber-600 dark:bg-amber-600 dark:hover:bg-amber-500"
+                }`}
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>
+                  {stoppingAfterCurrent
+                    ? t("立即停止", "Stop Now")
+                    : t("停止", "Stop")}
+                </span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -378,6 +447,47 @@ export const Composer: React.FC<ComposerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Pending Queue Strip (Visible whenever tasks are waiting in queue) */}
+      {queuedTasks.length > 0 && (
+        <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-[#f4f7fd] dark:bg-blue-500/10 border border-[#dbe7fd] dark:border-blue-500/25 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          <span className="font-semibold text-[#1967d2] dark:text-blue-300 mr-0.5">
+            {t(`队列等待 (${queuedTasks.length})`, `Queued (${queuedTasks.length})`)}:
+          </span>
+          {queuedTasks.map((qt, idx) => (
+            <span
+              key={qt.task_id}
+              className="inline-flex items-center gap-1 max-w-[240px] pl-2 pr-1 py-0.5 rounded-lg bg-white dark:bg-[#1a2030] border border-[#dce4f4] dark:border-white/10 text-gray-700 dark:text-gray-200"
+            >
+              <span className="font-mono text-[10.5px] text-[#1967d2] dark:text-blue-300">
+                #{idx + 1}
+              </span>
+              <span className="truncate">
+                {qt.mode === "img2img" ? t("重绘", "i2i") : t("文生图", "t2i")} x{qt.batch_count} · {qt.summary}
+              </span>
+              {onCancelQueueTask && (
+                <button
+                  type="button"
+                  onClick={() => onCancelQueueTask(qt.task_id)}
+                  title={t("移出队列", "Remove from queue")}
+                  className="w-4 h-4 rounded hover:bg-gray-200/80 dark:hover:bg-white/15 flex items-center justify-center text-gray-400 hover:text-red-500 cursor-pointer flex-shrink-0"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </span>
+          ))}
+          {queuedTasks.length > 1 && onClearQueue && (
+            <button
+              type="button"
+              onClick={onClearQueue}
+              className="ml-auto text-[11px] font-medium text-gray-500 hover:text-red-600 dark:text-gray-400 dark:hover:text-red-400 cursor-pointer px-1.5"
+            >
+              {t("清空队列", "Clear all")}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Expandable Parameter Popover with Explicit Close "X" Button */}
       {openPop && (

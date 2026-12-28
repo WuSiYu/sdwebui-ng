@@ -29,6 +29,7 @@ interface GalleryViewProps {
   onSendToImg2Img: (item: GalleryItem) => void;
   onSendToInpaint: (item: GalleryItem) => void;
   onSendToUpscale: (item: GalleryItem) => void;
+  onFavoriteToggled?: (filename: string, favorited: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -71,6 +72,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onSendToImg2Img,
   onSendToInpaint,
   onSendToUpscale,
+  onFavoriteToggled,
   onToast,
 }) => {
   const { t } = useI18n();
@@ -86,6 +88,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   const [summary, setSummary] = useState("");
   const [loading, setLoading] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState<GalleryItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
   const [hoverZone, setHoverZone] = useState<"left" | "middle" | "right">("middle");
   const swipeRef = useRef<{ x: number; y: number; swiped: boolean } | null>(null);
@@ -105,7 +109,19 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   );
 
   useEffect(() => {
-    if (selectedIdx === null || items.length <= 1) return;
+    if (!confirmDeleteItem) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setConfirmDeleteItem(null);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [confirmDeleteItem]);
+
+  useEffect(() => {
+    if (selectedIdx === null || items.length <= 1 || confirmDeleteItem) return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -121,7 +137,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedIdx, items.length, stepSelected]);
+  }, [selectedIdx, items.length, stepSelected, confirmDeleteItem]);
 
   // Auto-scroll both the main grid and the detail horizontal filmstrip when flipping left/right
   useEffect(() => {
@@ -202,27 +218,108 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   const selected = selectedIdx !== null ? items[selectedIdx] || null : null;
   const allUrls = items.map((it) => it.url);
 
-  const handleDelete = async (item: GalleryItem) => {
+  const executeConfirmedDelete = async () => {
+    if (!confirmDeleteItem || deleting) return;
+    const target = confirmDeleteItem;
+    setDeleting(true);
     try {
-      const res = await studioApi.deleteImage(item.path);
+      const res = await studioApi.deleteImage(target.path);
+      setConfirmDeleteItem(null);
       onToast(res.message);
       fetchPage();
     } catch (err: any) {
       onToast(err?.message || t("删除失败", "Failed to delete image"));
+    } finally {
+      setDeleting(false);
     }
   };
 
   const handleFav = async (item: GalleryItem) => {
     try {
       const res = await studioApi.favoriteImage(item.path);
-      onToast(res.message);
+      onFavoriteToggled?.(res.filename, res.favorited);
+      const isFavSource = source === "New: Favorites" || source === "New: Favorites ⭐";
+      if (!res.favorited && isFavSource) {
+        setItems((prev) => {
+          const next = prev.filter((it) => it.filename !== res.filename);
+          setSelectedIdx((curIdx) => {
+            if (curIdx === null) return null;
+            if (next.length === 0) return null;
+            return Math.min(curIdx, next.length - 1);
+          });
+          return next;
+        });
+      } else {
+        setItems((prev) =>
+          prev.map((it) =>
+            it.filename === res.filename ? { ...it, is_favorite: res.favorited } : it
+          )
+        );
+      }
+      onToast(
+        res.favorited
+          ? t(`已收藏 ${res.filename}`, `Saved to Favorites: ${res.filename}`)
+          : t(`已取消收藏 ${res.filename}`, `Removed from Favorites: ${res.filename}`)
+      );
     } catch (err: any) {
-      onToast(err?.message || t("收藏失败", "Failed to save favorite"));
+      onToast(err?.message || t("收藏操作失败", "Favorite toggle failed"));
     }
   };
 
   return (
-    <div className="h-full flex flex-col min-h-0">
+    <div className="relative h-full flex flex-col min-h-0">
+      {/* Delete Confirmation Dialog */}
+      {confirmDeleteItem && (
+        <div
+          className="fixed inset-0 z-[95] flex items-center justify-center p-4 bg-black/45 backdrop-blur-2xs"
+          onClick={() => !deleting && setConfirmDeleteItem(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#181c26] border border-[#e5e8ef] dark:border-[#2a3142] shadow-2xl p-4 space-y-3.5 text-xs"
+          >
+            <div className="flex items-start gap-3">
+              <img
+                src={confirmDeleteItem.thumb_url}
+                alt=""
+                className="w-14 h-18 rounded-lg object-cover border border-gray-200 dark:border-white/10 flex-shrink-0 bg-gray-100 dark:bg-[#10131a]"
+              />
+              <div className="min-w-0 space-y-1">
+                <h4 className="text-sm font-semibold text-gray-900 dark:text-white">
+                  {t("确认删除图片？", "Delete this image?")}
+                </h4>
+                <p className="font-mono text-[11px] text-gray-500 dark:text-gray-400 break-all">
+                  {confirmDeleteItem.filename}
+                </p>
+                <p className="text-gray-500 dark:text-gray-400 leading-relaxed">
+                  {t(
+                    "删除后无法从页面恢复，确定继续吗？",
+                    "This file will be permanently deleted from disk."
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDeleteItem(null)}
+                className="h-8 px-3.5 rounded-lg border border-gray-200 dark:border-white/12 hover:bg-gray-100 dark:hover:bg-white/8 font-medium text-gray-700 dark:text-gray-200 cursor-pointer"
+              >
+                {t("取消", "Cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={executeConfirmedDelete}
+                className="h-8 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold shadow-2xs cursor-pointer disabled:opacity-60"
+              >
+                {deleting ? t("删除中...", "Deleting...") : t("确认删除", "Delete")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Top Filter & Pagination Bar */}
       <div className="flex-shrink-0 pb-3 border-b border-[#eef0f4] dark:border-white/8 space-y-2.5">
         {/* Source Selector Pills */}
@@ -332,7 +429,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       {/* Main Split Body: Native Smooth-Scrolling Grid + Inspector Drawer */}
       <div className="flex-1 min-h-0 flex gap-4 pt-3 overflow-hidden">
         {/* Scrollable Auto-Wrapping Responsive Grid */}
-        <div ref={gridScrollRef} className="relative flex-1 min-h-0 overflow-y-auto pr-1 pb-10">
+        <div ref={gridScrollRef} className="relative flex-1 min-h-0 overflow-y-auto overscroll-contain pr-1 pb-10">
           {items.length === 0 ? (
             <div className="h-64 flex items-center justify-center text-xs text-gray-400">
               {loading
@@ -365,6 +462,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                         loading="lazy"
                         className="w-full h-full object-contain"
                       />
+                      {it.is_favorite && (
+                        <span className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-black/50 backdrop-blur-2xs flex items-center justify-center pointer-events-none">
+                          <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                        </span>
+                      )}
                       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/65 via-black/25 to-transparent p-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
                         <p className="text-[10px] font-mono text-white truncate">
                           {it.parsed?.Seed ? `Seed ${it.parsed.Seed}` : it.filename}
@@ -405,10 +507,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           )}
         </div>
 
-        {/* Inspector Drawer (Desktop Side Panel / Mobile Modal Sheet) */}
+        {/* Inspector Drawer (Contained inside Gallery workspace so it never covers Left Sidebar; pinned header + subtle shadow) */}
         {selected && selectedIdx !== null && (
-          <div className="fixed inset-x-2 bottom-2.5 top-13 z-40 lg:static lg:inset-auto lg:w-[390px] xl:w-[430px] flex-shrink-0 rounded-2xl bg-white dark:bg-[#151821] border border-[#e6e8ee] dark:border-[#252a38] shadow-xl lg:shadow-none p-3.5 overflow-y-auto flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
+          <div className="absolute inset-1 sm:inset-2 z-30 lg:static lg:inset-auto lg:w-[390px] xl:w-[430px] flex-shrink-0 rounded-2xl bg-white dark:bg-[#151821] border border-[#e3e6ee] dark:border-[#252a38] shadow-[0_12px_36px_rgba(15,23,42,0.12),0_2px_8px_rgba(15,23,42,0.05)] lg:shadow-[0_6px_24px_rgba(15,23,42,0.07),0_1px_4px_rgba(15,23,42,0.04)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden flex flex-col">
+            {/* Pinned Top Bar (Never scrolls away!) */}
+            <div className="flex-shrink-0 px-3.5 py-2.5 border-b border-[#eef0f4] dark:border-white/8 bg-white/95 dark:bg-[#151821]/95 backdrop-blur-md flex items-center justify-between gap-2">
               <div className="min-w-0 flex items-center gap-1.5">
                 {items.length > 1 && (
                   <span className="flex-shrink-0 rounded-md bg-[#eef3fe] dark:bg-blue-500/15 px-1.5 py-0.5 text-[11px] font-mono font-semibold text-[#1967d2] dark:text-blue-300">
@@ -443,12 +546,16 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedIdx(null)}
+                  title={t("关闭", "Close")}
                   className="w-7 h-7 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-500 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
+
+            {/* Scrollable Body below Pinned Header */}
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3.5 flex flex-col gap-3">
 
             {/* Taller Swipeable & 1/4-1/2-1/4 Interactive Preview Stage (iOS Long-Press Save Supported) */}
             <div
@@ -608,58 +715,65 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               </div>
             )}
 
-            {/* Action Buttons */}
-            <div className="grid grid-cols-2 gap-1.5 text-xs">
+            {/* Adaptive 6-Action Grid (Auto-fits 2 / 3 / 6 columns based on drawer width) */}
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(106px,1fr))] gap-1.5 text-xs">
               <button
                 type="button"
                 onClick={() => onSendToTxt2Img(selected)}
-                className="inline-flex items-center justify-center gap-1.5 h-8.5 rounded-lg bg-[#1a73e8] hover:bg-[#1557b0] text-white font-medium transition cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg bg-[#1a73e8] hover:bg-[#1557b0] text-white font-medium transition cursor-pointer"
               >
-                <ArrowUpRight className="w-3.5 h-3.5" />
-                <span>{t("填入文生图", "Send to txt2img")}</span>
+                <ArrowUpRight className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="truncate">{t("填入文生图", "txt2img")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => onSendToImg2Img(selected)}
-                className="inline-flex items-center justify-center gap-1.5 h-8.5 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 font-medium cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 font-medium cursor-pointer"
               >
-                <ImageIcon className="w-3.5 h-3.5" />
-                <span>{t("图生图", "img2img")}</span>
+                <ImageIcon className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="truncate">{t("图生图", "img2img")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => onSendToInpaint(selected)}
-                className="inline-flex items-center justify-center gap-1.5 h-8.5 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 font-medium cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 font-medium cursor-pointer"
               >
-                <Paintbrush className="w-3.5 h-3.5" />
-                <span>{t("局部重绘", "Inpaint")}</span>
+                <Paintbrush className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="truncate">{t("局部重绘", "Inpaint")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => onSendToUpscale(selected)}
-                className="inline-flex items-center justify-center gap-1.5 h-8.5 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 font-medium cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 font-medium cursor-pointer"
               >
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span>{t("超分放大", "Upscale")}</span>
+                <Maximize2 className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="truncate">{t("超分放大", "Upscale")}</span>
               </button>
-            </div>
-
-            <div className="flex items-center gap-1.5 text-xs">
               <button
                 type="button"
                 onClick={() => handleFav(selected)}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-lg border border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6 cursor-pointer"
+                className={`inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border font-medium transition cursor-pointer ${
+                  selected.is_favorite
+                    ? "border-amber-300 dark:border-amber-500/40 bg-amber-50/85 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : "border-gray-200 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-white/6"
+                }`}
               >
-                <Star className="w-3.5 h-3.5" />
-                <span>{t("收藏", "Favorite")}</span>
+                <Star
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${
+                    selected.is_favorite ? "fill-amber-400 text-amber-500" : ""
+                  }`}
+                />
+                <span className="truncate">
+                  {selected.is_favorite ? t("已收藏", "Favorited") : t("收藏", "Favorite")}
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() => handleDelete(selected)}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-100/70 cursor-pointer"
+                onClick={() => setConfirmDeleteItem(selected)}
+                className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-100/70 font-medium cursor-pointer"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{t("删除", "Delete")}</span>
+                <Trash2 className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="truncate">{t("删除", "Delete")}</span>
               </button>
             </div>
 
@@ -686,6 +800,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 </pre>
               </div>
             )}
+            </div>
           </div>
         )}
       </div>

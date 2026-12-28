@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 
-export const BATCH_COUNT_PRESETS = [1, 2, 4, 8, 16, 32, 64, 256] as const;
+export const BATCH_COUNT_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256] as const;
 
 interface BatchCountSelectorProps {
   value: number;
@@ -60,13 +60,13 @@ export const BatchCountSelector: React.FC<BatchCountSelectorProps> = ({ value, o
               key={n}
               type="button"
               onClick={() => selectPreset(n)}
-              className={`flex-1 min-w-[48px] h-7 px-1.5 rounded-lg text-xs font-mono transition cursor-pointer ${
+              className={`flex-1 min-w-[44px] h-7 px-1.5 rounded-lg text-xs font-mono transition cursor-pointer ${
                 active
                   ? "bg-white dark:bg-[#252b3b] text-[#1a73e8] dark:text-blue-400 font-semibold shadow-2xs"
                   : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
               }`}
             >
-              ×{n}
+              x{n}
             </button>
           );
         })}
@@ -89,7 +89,7 @@ export const BatchCountSelector: React.FC<BatchCountSelectorProps> = ({ value, o
             {t("自定义张数 (1–512)", "Custom count (1–512)")}
           </span>
           <div className="inline-flex items-center gap-1.5">
-            <span className="text-xs font-mono text-gray-400">×</span>
+            <span className="text-xs font-mono text-gray-400">x</span>
             <input
               ref={inputRef}
               type="number"

@@ -32,6 +32,7 @@ from sdwebui_ng.engine import (
     parse_generation_parameters,
     read_png_parameters,
 )
+from sdwebui_ng.engine.queue import StudioQueueManager
 from sdwebui_ng.models import list_available_upscalers
 from sdwebui_ng.ui.image_browser import BROWSER_SOURCES, ImageBrowserIndex
 
@@ -212,6 +213,17 @@ class GalleryActionRequest(BaseModel):
     path: str
 
 
+class StudioQueueEnqueueRequest(BaseModel):
+    mode: str = "txt2img"  # "txt2img" | "img2img"
+    txt2img: StudioTxt2ImgRequest | None = None
+    img2img: StudioImg2ImgRequest | None = None
+
+
+class StudioQueueCancelRequest(BaseModel):
+    task_id: int | None = None
+    clear_all: bool = False
+
+
 def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     router = APIRouter(prefix="/api/studio", tags=["Antigravity Studio UI"])
     THUMB_CACHE_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -225,6 +237,42 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         if "inst" not in _browser_holder:
             _browser_holder["inst"] = ImageBrowserIndex(pm.opts)
         return _browser_holder["inst"]
+
+    def _format_generation_items(res: Any, fallback_seed: int) -> list[dict[str, Any]]:
+        ib = _browser()
+        items: list[dict[str, Any]] = []
+        for idx, im in enumerate(res.images):
+            sp = res.saved_paths[idx] if idx < len(res.saved_paths) else None
+            seed_v = res.seeds[idx] if idx < len(res.seeds) else fallback_seed
+            info_v = res.infotexts[idx] if idx < len(res.infotexts) else ""
+            if sp and Path(sp).exists():
+                url = _file_url(sp)
+                t_url = _thumb_url(sp, 360)
+                p_str = str(sp)
+                fname = Path(sp).name
+                fav = ib.is_favorite(sp)
+            else:
+                url = _encode_png_data_url(im)
+                t_url = url
+                p_str = ""
+                fname = f"seed-{seed_v}.png"
+                fav = False
+            items.append(
+                {
+                    "url": url,
+                    "thumb_url": t_url,
+                    "path": p_str,
+                    "filename": fname,
+                    "seed": seed_v,
+                    "infotext": info_v,
+                    "width": im.width,
+                    "height": im.height,
+                    "is_favorite": fav,
+                }
+            )
+        return items
+
+    _queue = StudioQueueManager(_pipe, _format_generation_items)
 
     def _validate_image_path(raw_path: str) -> Path:
         pm = _pipe()
@@ -350,6 +398,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             "pixel_upscalers": [u for u in upscalers if not u.startswith("Latent")],
             "browser_sources": sources,
             "options": opts.to_dict(),
+            "queue": _queue.snapshot(include_latest_by_mode=True),
         }
 
     @router.get("/status")
@@ -360,11 +409,15 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
     async def studio_progress(
         since: int = Query(0, ge=0),
         skip_preview: bool = Query(False),
+        after_task: int | None = Query(None),
     ) -> dict[str, Any]:
         st = _pipe().state
+        ib = _browser()
+        q_snap = _queue.snapshot(after_task=after_task)
+        has_queue_work = (q_snap["active_task"] is not None) or (q_snap["queued_count"] > 0)
         if not st.busy:
             return {
-                "busy": False,
+                "busy": has_queue_work,
                 "job_id": st.job_id,
                 "progress": 0.0,
                 "sampling_step": st.sampling_step,
@@ -376,6 +429,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                 "completed_images": 0,
                 "total_images": 0,
                 "new_items": [],
+                "queue": q_snap,
             }
 
         job_id = st.job_id
@@ -397,11 +451,13 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                 t_url = _thumb_url(ent.out_path, 360)
                 p_str = str(ent.out_path)
                 fname = ent.out_path.name
+                fav = ib.is_favorite(ent.out_path)
             else:
                 url = _encode_png_data_url(ent.image)
                 t_url = url
                 p_str = ""
                 fname = f"seed-{ent.seed}.png"
+                fav = False
             new_items.append(
                 {
                     "url": url,
@@ -412,6 +468,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                     "infotext": ent.infotext,
                     "width": ent.width,
                     "height": ent.height,
+                    "is_favorite": fav,
                 }
             )
 
@@ -435,6 +492,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             "completed_images": ready_count,
             "total_images": st.total_images,
             "new_items": new_items,
+            "queue": q_snap,
         }
 
     @router.post("/interrupt")
@@ -561,10 +619,8 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             pm.ensure_loaded(opts.sd_model_checkpoint)
         return {"status": _status_payload(), "options": opts.to_dict()}
 
-    @router.post("/txt2img")
-    def studio_txt2img(req: StudioTxt2ImgRequest) -> dict[str, Any]:
-        pm = _pipe()
-        p = Txt2ImgParams(
+    def _build_txt2img_params(req: StudioTxt2ImgRequest) -> Txt2ImgParams:
+        return Txt2ImgParams(
             prompt=req.prompt,
             negative_prompt=req.negative_prompt,
             steps=max(1, int(req.steps)),
@@ -589,46 +645,8 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             denoising_strength=float(req.denoising_strength),
             save_images=True,
         )
-        res = pm.txt2img(p)
-        items: list[dict[str, Any]] = []
-        for idx, im in enumerate(res.images):
-            sp = res.saved_paths[idx] if idx < len(res.saved_paths) else None
-            seed_v = res.seeds[idx] if idx < len(res.seeds) else req.seed
-            info_v = res.infotexts[idx] if idx < len(res.infotexts) else ""
-            if sp and Path(sp).exists():
-                url = _file_url(sp)
-                t_url = _thumb_url(sp, 360)
-                p_str = str(sp)
-                fname = Path(sp).name
-            else:
-                url = _encode_png_data_url(im)
-                t_url = url
-                p_str = ""
-                fname = f"seed-{seed_v}.png"
-            items.append(
-                {
-                    "url": url,
-                    "thumb_url": t_url,
-                    "path": p_str,
-                    "filename": fname,
-                    "seed": seed_v,
-                    "infotext": info_v,
-                    "width": im.width,
-                    "height": im.height,
-                }
-            )
-        done_steps = pm.state.sampling_step or pm.state.sampling_steps or int(req.steps)
-        return {
-            "items": items,
-            "elapsed_sec": round(res.elapsed_sec, 3),
-            "done_steps": done_steps,
-            "timings_ms": {k: round(v, 1) for k, v in res.timings_ms.items()},
-            "status": _status_payload(),
-        }
 
-    @router.post("/img2img")
-    def studio_img2img(req: StudioImg2ImgRequest) -> dict[str, Any]:
-        pm = _pipe()
+    def _build_img2img_params(req: StudioImg2ImgRequest) -> Img2ImgParams:
         init_im: Image.Image | None = None
         if req.init_image:
             init_im = _decode_data_url(req.init_image)
@@ -644,8 +662,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             if (req.mode == "inpaint_sketch" and req.sketch_image)
             else None
         )
-
-        p = Img2ImgParams(
+        return Img2ImgParams(
             init_image=init_im,
             mask_image=mask_im,
             sketch_image=sketch_im,
@@ -676,34 +693,55 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
             clip_skip=int(req.clip_skip),
             save_images=True,
         )
-        res = pm.img2img(p)
-        items: list[dict[str, Any]] = []
-        for idx, im in enumerate(res.images):
-            sp = res.saved_paths[idx] if idx < len(res.saved_paths) else None
-            seed_v = res.seeds[idx] if idx < len(res.seeds) else req.seed
-            info_v = res.infotexts[idx] if idx < len(res.infotexts) else ""
-            if sp and Path(sp).exists():
-                url = _file_url(sp)
-                t_url = _thumb_url(sp, 360)
-                p_str = str(sp)
-                fname = Path(sp).name
-            else:
-                url = _encode_png_data_url(im)
-                t_url = url
-                p_str = ""
-                fname = f"seed-{seed_v}.png"
-            items.append(
-                {
-                    "url": url,
-                    "thumb_url": t_url,
-                    "path": p_str,
-                    "filename": fname,
-                    "seed": seed_v,
-                    "infotext": info_v,
-                    "width": im.width,
-                    "height": im.height,
-                }
+
+    @router.post("/queue/enqueue")
+    def studio_queue_enqueue(req: StudioQueueEnqueueRequest) -> dict[str, Any]:
+        if req.mode == "txt2img":
+            if req.txt2img is None:
+                raise HTTPException(status_code=400, detail="txt2img payload required")
+            p = _build_txt2img_params(req.txt2img)
+            raw_p = " ".join(req.txt2img.prompt.strip().split())
+            summary = (raw_p[:42] + "…") if len(raw_p) > 42 else (raw_p or "txt2img")
+            return _queue.enqueue("txt2img", p, summary)
+        if req.mode == "img2img":
+            if req.img2img is None:
+                raise HTTPException(status_code=400, detail="img2img payload required")
+            p_i = _build_img2img_params(req.img2img)
+            raw_p = " ".join(req.img2img.prompt.strip().split())
+            tag = (
+                "Inpaint"
+                if req.img2img.mode in ("inpaint", "inpaint_sketch")
+                else "img2img"
             )
+            summary = (raw_p[:38] + "…") if len(raw_p) > 38 else (raw_p or tag)
+            return _queue.enqueue("img2img", p_i, summary)
+        raise HTTPException(status_code=400, detail=f"Unsupported queue mode: {req.mode}")
+
+    @router.post("/queue/cancel")
+    def studio_queue_cancel(req: StudioQueueCancelRequest) -> dict[str, Any]:
+        return _queue.cancel(task_id=req.task_id, clear_all=req.clear_all)
+
+    @router.post("/txt2img")
+    def studio_txt2img(req: StudioTxt2ImgRequest) -> dict[str, Any]:
+        pm = _pipe()
+        p = _build_txt2img_params(req)
+        res = pm.txt2img(p)
+        items = _format_generation_items(res, req.seed)
+        done_steps = pm.state.sampling_step or pm.state.sampling_steps or int(req.steps)
+        return {
+            "items": items,
+            "elapsed_sec": round(res.elapsed_sec, 3),
+            "done_steps": done_steps,
+            "timings_ms": {k: round(v, 1) for k, v in res.timings_ms.items()},
+            "status": _status_payload(),
+        }
+
+    @router.post("/img2img")
+    def studio_img2img(req: StudioImg2ImgRequest) -> dict[str, Any]:
+        pm = _pipe()
+        p = _build_img2img_params(req)
+        res = pm.img2img(p)
+        items = _format_generation_items(res, req.seed)
         return {
             "items": items,
             "elapsed_sec": round(res.elapsed_sec, 3),
@@ -927,6 +965,7 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
                     "size_kb": size_kb,
                     "infotext": info,
                     "parsed": parsed,
+                    "is_favorite": ib.is_favorite(fp),
                 }
             )
         return {
@@ -938,10 +977,14 @@ def build_studio_router(pipe: SDXLPipelineManager | None = None) -> APIRouter:
         }
 
     @router.post("/gallery/favorite")
-    def studio_gallery_favorite(req: GalleryActionRequest) -> dict[str, str]:
+    def studio_gallery_favorite(req: GalleryActionRequest) -> dict[str, Any]:
         vp = _validate_image_path(req.path)
-        msg = _browser().copy_to_favorites(str(vp))
-        return {"message": msg}
+        favorited, msg = _browser().toggle_favorite(str(vp))
+        return {
+            "favorited": favorited,
+            "filename": vp.name,
+            "message": msg,
+        }
 
     @router.post("/gallery/delete")
     def studio_gallery_delete(req: GalleryActionRequest) -> dict[str, str]:

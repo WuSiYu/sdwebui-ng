@@ -42,6 +42,8 @@ import type {
   GeneratedItem,
   Img2ImgState,
   ProgressState,
+  QueueCompletedTask,
+  QueueSnapshot,
   TabId,
   Txt2ImgState,
 } from "./types";
@@ -63,6 +65,23 @@ const PRIMARY_NAV_SPECS: { id: TabId; zh: string; en: string; Icon: React.FC<any
 
 function formatUpscalerLabel(u: string): string {
   return u === "SwinIR_4x.v2" ? "SwinIR v2" : u;
+}
+
+function getEnginePresetShortCode(presetId: string): string {
+  switch (presetId) {
+    case "fast":
+      return "F";
+    case "fast_plus":
+      return "F+";
+    case "turbo":
+      return "T";
+    case "turbo_plus":
+      return "T+";
+    case "slow":
+      return "S";
+    default:
+      return "C";
+  }
 }
 
 export const App: React.FC = () => {
@@ -133,6 +152,65 @@ export const App: React.FC = () => {
   }, []);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [railPresetOpen, setRailPresetOpen] = useState(false);
+  const railPresetRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!railPresetOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (railPresetRef.current && !railPresetRef.current.contains(e.target as Node)) {
+        setRailPresetOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [railPresetOpen]);
+
+  const [livePreviewEnabled, setLivePreviewEnabled] = useState<boolean>(() => {
+    try {
+      const v = window.localStorage.getItem("sdng-live-preview");
+      return v === null ? true : v === "1";
+    } catch {
+      return true;
+    }
+  });
+  const livePreviewRef = useRef<boolean>(livePreviewEnabled);
+  useEffect(() => {
+    livePreviewRef.current = livePreviewEnabled;
+  }, [livePreviewEnabled]);
+
+  const toggleLivePreview = useCallback(() => {
+    setLivePreviewEnabled((prev) => {
+      const next = !prev;
+      livePreviewRef.current = next;
+      try {
+        window.localStorage.setItem("sdng-live-preview", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      studioApi
+        .updateOptions({ live_previews_enable: next })
+        .then((res) => {
+          setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+        })
+        .catch(() => {
+          // ignore
+        });
+      return next;
+    });
+  }, []);
+
+  const [isXlViewport, setIsXlViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1280 : true
+  );
+  useEffect(() => {
+    const mql = window.matchMedia("(min-width: 1280px)");
+    const onChange = (ev: MediaQueryListEvent) => setIsXlViewport(ev.matches);
+    setIsXlViewport(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+
   const [paramsDrawerOpen, setParamsDrawerOpen] = useState<boolean>(() => {
     try {
       const v = window.localStorage.getItem("sdng-params-drawer");
@@ -142,9 +220,10 @@ export const App: React.FC = () => {
     }
   });
   const [mobileParamsOpen, setMobileParamsOpen] = useState(false);
+  const effectiveParamsOpen = isXlViewport ? paramsDrawerOpen : mobileParamsOpen;
 
   const toggleParamsDrawer = () => {
-    if (window.innerWidth < 1280) {
+    if (!isXlViewport) {
       setMobileParamsOpen((v) => !v);
     } else {
       setParamsDrawerOpen((v) => {
@@ -177,14 +256,17 @@ export const App: React.FC = () => {
     onIndexChange?: (idx: number) => void;
   } | null>(null);
 
-  // Generation & Live Multi-Image Stream State
+  // Generation, Server-Backed Queue & Reconnect Recovery State
   const [isGenerating, setIsGenerating] = useState(false);
   const [stoppingAfterCurrent, setStoppingAfterCurrent] = useState(false);
   const [genTarget, setGenTarget] = useState<"txt2img" | "img2img" | null>(null);
   const [progress, setProgress] = useState<ProgressState | null>(null);
+  const [queueSnap, setQueueSnap] = useState<QueueSnapshot | null>(null);
   const activeGenTargetRef = useRef<"txt2img" | "img2img" | null>(null);
   const streamedCountRef = useRef<number>(0);
   const activeJobIdRef = useRef<number>(-1);
+  const activeTaskIdRef = useRef<number>(-1);
+  const lastFinishedTaskIdRef = useRef<number>(0);
 
   // txt2img State
   const [t2i, setT2i] = useState<Txt2ImgState>({
@@ -281,7 +363,116 @@ export const App: React.FC = () => {
   const [inspParsed, setInspParsed] = useState<Record<string, any>>({});
   const [inspCopied, setInspCopied] = useState(false);
 
-  // Initial Bootstrap
+  const applyCompletedTaskResult = useCallback(
+    (ft: QueueCompletedTask, settleSlot = true) => {
+      if (ft.status === "failed") {
+        showToast(ft.error || t("队列任务生成失败", "Queued generation failed"));
+        return;
+      }
+      if (ft.status !== "completed" || !ft.items.length) return;
+
+      if (ft.mode === "txt2img") {
+        setT2iOutputs(ft.items);
+        if (settleSlot) {
+          setT2iSelSlot((prev) =>
+            prev === "live"
+              ? Math.max(0, ft.items.length - 1)
+              : Math.min(prev, Math.max(0, ft.items.length - 1))
+          );
+        }
+        if (ft.items[0]) setT2iLastSeed(ft.items[0].seed);
+        const unetMs = ft.timings_ms?.unet_ms || 0;
+        const stepsDone = ft.done_steps || 25 * Math.max(1, ft.items.length);
+        const its = unetMs > 0 ? (stepsDone / (unetMs / 1000)).toFixed(1) : "-";
+        setT2iTelemetry(
+          `${ft.elapsed_sec.toFixed(2)}s (${ft.items.length}${t("张", " img")}) · UNet ${Math.round(
+            unetMs
+          )}ms (${its} it/s) · VAE ${Math.round(ft.timings_ms?.vae_and_dma_ms || 0)}ms · Seed ${
+            ft.items[0]?.seed ?? -1
+          }`
+        );
+      } else if (ft.mode === "img2img") {
+        setI2iOutputs(ft.items);
+        if (settleSlot) {
+          setI2iSelSlot((prev) =>
+            prev === "live"
+              ? Math.max(0, ft.items.length - 1)
+              : Math.min(prev, Math.max(0, ft.items.length - 1))
+          );
+        }
+        if (ft.items[0]) setI2iLastSeed(ft.items[0].seed);
+        setI2iTelemetry(
+          `img2img · ${ft.elapsed_sec.toFixed(2)}s (${ft.items.length}${t("张", " img")}) · Seed ${
+            ft.items[0]?.seed ?? -1
+          }`
+        );
+      }
+    },
+    [showToast, t]
+  );
+
+  // Sync live/recoverable server session state (called on bootstrap + mobile screen wake / network reconnect)
+  const syncServerQueueSession = useCallback(
+    async (initialQueue?: QueueSnapshot) => {
+      try {
+        const pr = await studioApi.progress(
+          0,
+          !livePreviewRef.current,
+          lastFinishedTaskIdRef.current
+        );
+        const q = pr.queue || initialQueue;
+        if (q) {
+          setQueueSnap(q);
+          if (q.finished_tasks?.length) {
+            for (const ft of q.finished_tasks) {
+              if (ft.task_id > lastFinishedTaskIdRef.current) {
+                lastFinishedTaskIdRef.current = ft.task_id;
+                applyCompletedTaskResult(ft);
+              }
+            }
+          } else if (q.last_finished_task_id > lastFinishedTaskIdRef.current) {
+            lastFinishedTaskIdRef.current = q.last_finished_task_id;
+          }
+        }
+
+        const activeTask = q?.active_task || null;
+        const fallbackMode: "txt2img" | "img2img" =
+          pr.job === "img2img" || pr.job === "inpaint" ? "img2img" : "txt2img";
+        const effMode = activeTask?.mode || fallbackMode;
+
+        if (pr.busy || activeTask || (q?.queued_count ?? 0) > 0) {
+          const isNewAttach = activeTask
+            ? activeTaskIdRef.current !== activeTask.task_id
+            : activeJobIdRef.current !== pr.job_id;
+          if (activeTask) {
+            activeTaskIdRef.current = activeTask.task_id;
+          }
+          activeGenTargetRef.current = effMode;
+          activeJobIdRef.current = pr.job_id;
+          streamedCountRef.current = pr.completed_images;
+          setGenTarget(effMode);
+          setProgress(pr);
+          setStoppingAfterCurrent(Boolean(pr.stop_after_current));
+          const currentItems = pr.new_items || [];
+          if (effMode === "txt2img") {
+            setT2iOutputs(currentItems);
+            if (isNewAttach) setT2iSelSlot("live");
+            if (currentItems[0]) setT2iLastSeed(currentItems[0].seed);
+          } else {
+            setI2iOutputs(currentItems);
+            if (isNewAttach) setI2iSelSlot("live");
+            if (currentItems[0]) setI2iLastSeed(currentItems[0].seed);
+          }
+          setIsGenerating(true);
+        }
+      } catch {
+        // ignore offline check error
+      }
+    },
+    [applyCompletedTaskResult]
+  );
+
+  // Initial Bootstrap + Session Recovery on Page Reload
   useEffect(() => {
     studioApi
       .bootstrap()
@@ -291,6 +482,19 @@ export const App: React.FC = () => {
           const cs = data.options.CLIP_stop_at_last_layers;
           setT2i((p) => ({ ...p, clip_skip: cs }));
           setI2i((p) => ({ ...p, clip_skip: cs }));
+        }
+        try {
+          const storedPreview = window.localStorage.getItem("sdng-live-preview");
+          if (storedPreview !== null) {
+            const want = storedPreview === "1";
+            if (Boolean(data.options?.live_previews_enable) !== want) {
+              studioApi.updateOptions({ live_previews_enable: want }).catch(() => {});
+            }
+          } else if (typeof data.options?.live_previews_enable === "boolean") {
+            setLivePreviewEnabled(data.options.live_previews_enable);
+          }
+        } catch {
+          // ignore
         }
         if (data.pixel_upscalers?.length) {
           const pref = data.pixel_upscalers.includes("SwinIR_4x.v2")
@@ -306,13 +510,46 @@ export const App: React.FC = () => {
                 : "Latent",
           }));
         }
+
+        // Restore most recent completed outputs & attach to any active/queued server job!
+        if (data.queue) {
+          lastFinishedTaskIdRef.current = data.queue.last_finished_task_id || 0;
+          setQueueSnap(data.queue);
+          const activeMode = data.queue.active_task?.mode;
+          if (data.queue.latest_completed?.txt2img && activeMode !== "txt2img") {
+            applyCompletedTaskResult(data.queue.latest_completed.txt2img);
+          }
+          if (data.queue.latest_completed?.img2img && activeMode !== "img2img") {
+            applyCompletedTaskResult(data.queue.latest_completed.img2img);
+          }
+          if (data.queue.active_task || data.queue.queued_count > 0) {
+            syncServerQueueSession(data.queue);
+          }
+        } else {
+          syncServerQueueSession();
+        }
       })
       .catch((err) =>
         showToast(`${t("连接后端失败", "Backend connection failed")}: ${err.message}`)
       );
-  }, [showToast, t]);
+  }, [applyCompletedTaskResult, showToast, syncServerQueueSession, t]);
 
-  // Poll Progress & Stream Completed Batch Images ONLY while generating (0% idle polling, non-preemptive!)
+  // Auto-recover when mobile screen wakes up or Wi-Fi reconnects
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState === "visible") {
+        syncServerQueueSession();
+      }
+    };
+    window.addEventListener("online", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.removeEventListener("online", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [syncServerQueueSession]);
+
+  // Poll Progress & Multi-Task Queue Stream while busy (0% idle polling, survives task transitions & disconnects!)
   useEffect(() => {
     if (!isGenerating) {
       setProgress(null);
@@ -326,14 +563,55 @@ export const App: React.FC = () => {
       inFlight = true;
       try {
         const since = streamedCountRef.current;
-        const pr = await studioApi.progress(since, false);
+        const pr = await studioApi.progress(
+          since,
+          !livePreviewRef.current,
+          lastFinishedTaskIdRef.current
+        );
         if (cancelled) return;
         setProgress(pr);
-        if (pr.stop_after_current) {
-          setStoppingAfterCurrent(true);
+        if (pr.queue) {
+          setQueueSnap(pr.queue);
+        }
+        setStoppingAfterCurrent(Boolean(pr.stop_after_current));
+
+        // 1. Deliver any tasks that finished since last poll
+        if (pr.queue?.finished_tasks?.length) {
+          for (const ft of pr.queue.finished_tasks) {
+            if (ft.task_id > lastFinishedTaskIdRef.current) {
+              lastFinishedTaskIdRef.current = ft.task_id;
+              applyCompletedTaskResult(ft);
+            }
+          }
+          studioApi
+            .status()
+            .then((st) => setBoot((prev) => (prev ? { ...prev, status: st } : prev)))
+            .catch(() => {});
         }
 
-        if (pr.busy) {
+        // 2. Detect transition onto next queued task
+        const activeTask = pr.queue?.active_task || null;
+        if (activeTask && activeTaskIdRef.current !== activeTask.task_id) {
+          activeTaskIdRef.current = activeTask.task_id;
+          activeGenTargetRef.current = activeTask.mode;
+          activeJobIdRef.current = -1;
+          streamedCountRef.current = 0;
+          setGenTarget(activeTask.mode);
+          setStoppingAfterCurrent(false);
+          if (activeTask.mode === "txt2img") {
+            setT2iOutputs([]);
+            setT2iSelSlot("live");
+            setT2iTelemetry("");
+          } else {
+            setI2iOutputs([]);
+            setI2iSelSlot("live");
+            setI2iTelemetry("");
+          }
+          return;
+        }
+
+        // 3. Stream live images of the currently running job
+        if (pr.busy && pr.job_id > 0) {
           if (activeJobIdRef.current !== pr.job_id) {
             activeJobIdRef.current = pr.job_id;
             streamedCountRef.current = 0;
@@ -347,13 +625,11 @@ export const App: React.FC = () => {
             streamedCountRef.current = pr.completed_images;
             const target = activeGenTargetRef.current;
             if (target === "txt2img") {
-              // Append newly finished images WITHOUT altering t2iSelSlot ("live" stays "live", number stays number!)
               setT2iOutputs((prev) => [...prev.slice(0, since), ...pr.new_items]);
               if (since === 0 && pr.new_items[0]) {
                 setT2iLastSeed(pr.new_items[0].seed);
               }
             } else if (target === "img2img") {
-              // Append newly finished images WITHOUT altering i2iSelSlot ("live" stays "live", number stays number!)
               setI2iOutputs((prev) => [...prev.slice(0, since), ...pr.new_items]);
               if (since === 0 && pr.new_items[0]) {
                 setI2iLastSeed(pr.new_items[0].seed);
@@ -361,108 +637,147 @@ export const App: React.FC = () => {
             }
           }
         }
+
+        // 4. Exit polling cleanly once queue & GPU are both idle
+        const stillWorking =
+          pr.busy ||
+          Boolean(pr.queue?.active_task) ||
+          (pr.queue?.queued_count ?? 0) > 0;
+        if (!stillWorking) {
+          activeTaskIdRef.current = -1;
+          activeGenTargetRef.current = null;
+          setGenTarget(null);
+          setStoppingAfterCurrent(false);
+          setIsGenerating(false);
+        }
       } catch {
-        // ignore transient poll errors
+        // Keep isGenerating=true across transient Wi-Fi drops so polling auto-recovers on reconnect!
       } finally {
         inFlight = false;
       }
     };
 
+    pollOnce();
     const timer = window.setInterval(pollOnce, 220);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isGenerating]);
+  }, [applyCompletedTaskResult, isGenerating]);
 
-  // Handlers: Generation
-  const runTxt2Img = async () => {
-    if (isGenerating) return;
-    activeGenTargetRef.current = "txt2img";
-    streamedCountRef.current = 0;
-    activeJobIdRef.current = -1;
-    setGenTarget("txt2img");
-    setT2iOutputs([]);
-    setT2iSelSlot("live");
-    setT2iTelemetry("");
-    setStoppingAfterCurrent(false);
-    setIsGenerating(true);
+  // Handlers: Generation & Queueing (All studio runs go through persistent server queue!)
+  const submitTxt2Img = async (asQueue = false) => {
+    const wasBusy = isGenerating;
     try {
-      const res = await studioApi.txt2img({ ...t2i, batch_size: 1 });
-      setT2iOutputs(res.items);
-      // If user remained on "live", settle onto the final finished image; if viewing an earlier image, keep it!
-      setT2iSelSlot((prev) =>
-        prev === "live"
-          ? Math.max(0, res.items.length - 1)
-          : Math.min(prev, Math.max(0, res.items.length - 1))
-      );
-      if (res.items[0]) setT2iLastSeed(res.items[0].seed);
-      setBoot((prev) => (prev ? { ...prev, status: res.status } : prev));
-      const unetMs = res.timings_ms?.unet_ms || 0;
-      const stepsDone = res.done_steps || t2i.steps * Math.max(1, res.items.length);
-      const its = unetMs > 0 ? (stepsDone / (unetMs / 1000)).toFixed(1) : "-";
-      setT2iTelemetry(
-        `${res.elapsed_sec.toFixed(2)}s (${res.items.length}${t("张", " img")}) · UNet ${Math.round(unetMs)}ms (${its} it/s) · VAE ${Math.round(
-          res.timings_ms?.vae_and_dma_ms || 0
-        )}ms · Seed ${res.items[0]?.seed ?? t2i.seed}`
-      );
+      const res = await studioApi.enqueueTxt2Img({ ...t2i, batch_size: 1 });
+      setQueueSnap(res.queue);
+      if (!wasBusy) {
+        activeTaskIdRef.current = res.task_id;
+        activeGenTargetRef.current = "txt2img";
+        streamedCountRef.current = 0;
+        activeJobIdRef.current = -1;
+        setGenTarget("txt2img");
+        setT2iOutputs([]);
+        setT2iSelSlot("live");
+        setT2iTelemetry("");
+        setStoppingAfterCurrent(false);
+        setIsGenerating(true);
+      } else if (asQueue) {
+        showToast(
+          t(
+            `已加入生成队列（等待中 ${res.queue.queued_count} 项）`,
+            `Added to queue (${res.queue.queued_count} waiting)`
+          )
+        );
+      }
     } catch (err: any) {
-      showToast(err?.message || t("生成出错", "Generation failed"));
-    } finally {
-      activeGenTargetRef.current = null;
-      setGenTarget(null);
-      setStoppingAfterCurrent(false);
-      setIsGenerating(false);
+      showToast(err?.message || t("提交任务失败", "Failed to enqueue generation"));
     }
   };
 
-  const runImg2Img = async () => {
-    if (isGenerating) return;
+  const submitImg2Img = async (asQueue = false) => {
     if (!i2i.init_image && !i2i.init_path) {
       showToast(t("请先上传或载入原图", "Load a source image first"));
       return;
     }
-    activeGenTargetRef.current = "img2img";
-    streamedCountRef.current = 0;
-    activeJobIdRef.current = -1;
-    setGenTarget("img2img");
-    setI2iOutputs([]);
-    setI2iSelSlot("live");
-    setI2iTelemetry("");
-    setStoppingAfterCurrent(false);
-    setIsGenerating(true);
+    const wasBusy = isGenerating;
     try {
-      const res = await studioApi.img2img({ ...i2i, batch_size: 1 });
-      setI2iOutputs(res.items);
-      setI2iSelSlot((prev) =>
-        prev === "live"
-          ? Math.max(0, res.items.length - 1)
-          : Math.min(prev, Math.max(0, res.items.length - 1))
-      );
-      if (res.items[0]) setI2iLastSeed(res.items[0].seed);
-      setBoot((prev) => (prev ? { ...prev, status: res.status } : prev));
-      const modeTag =
-        i2i.mode === "inpaint_sketch"
-          ? i2i.sketch_inpaint_only
-            ? "Inpaint Sketch"
-            : "Sketch"
-          : i2i.mode === "inpaint"
-          ? "Inpaint"
-          : "img2img";
-      setI2iTelemetry(
-        `${modeTag} · ${res.elapsed_sec.toFixed(
-          2
-        )}s (${res.items.length}${t("张", " img")}) · Seed ${res.items[0]?.seed ?? i2i.seed}`
-      );
+      const res = await studioApi.enqueueImg2Img({ ...i2i, batch_size: 1 });
+      setQueueSnap(res.queue);
+      if (!wasBusy) {
+        activeTaskIdRef.current = res.task_id;
+        activeGenTargetRef.current = "img2img";
+        streamedCountRef.current = 0;
+        activeJobIdRef.current = -1;
+        setGenTarget("img2img");
+        setI2iOutputs([]);
+        setI2iSelSlot("live");
+        setI2iTelemetry("");
+        setStoppingAfterCurrent(false);
+        setIsGenerating(true);
+      } else if (asQueue) {
+        showToast(
+          t(
+            `已加入生成队列（等待中 ${res.queue.queued_count} 项）`,
+            `Added to queue (${res.queue.queued_count} waiting)`
+          )
+        );
+      }
     } catch (err: any) {
-      showToast(err?.message || t("重绘出错", "Generation failed"));
-    } finally {
-      activeGenTargetRef.current = null;
-      setGenTarget(null);
-      setStoppingAfterCurrent(false);
-      setIsGenerating(false);
+      showToast(err?.message || t("提交重绘任务失败", "Failed to enqueue generation"));
     }
   };
+
+  const handleCancelQueueTask = async (taskId: number) => {
+    try {
+      const res = await studioApi.cancelQueue({ task_id: taskId });
+      setQueueSnap(res.queue);
+      showToast(t("已从队列移除", "Removed from queue"));
+    } catch (err: any) {
+      showToast(err?.message || t("取消队列任务失败", "Failed to cancel queued task"));
+    }
+  };
+
+  const handleClearQueue = async () => {
+    try {
+      const res = await studioApi.cancelQueue({ clear_all: true });
+      setQueueSnap(res.queue);
+      showToast(t("已清空等待队列", "Cleared pending queue"));
+    } catch (err: any) {
+      showToast(err?.message || t("清空队列失败", "Failed to clear queue"));
+    }
+  };
+
+  const syncFavoriteAcrossOutputs = useCallback((filename: string, favorited: boolean) => {
+    setT2iOutputs((prev) =>
+      prev.some((x) => x.filename === filename)
+        ? prev.map((x) => (x.filename === filename ? { ...x, is_favorite: favorited } : x))
+        : prev
+    );
+    setI2iOutputs((prev) =>
+      prev.some((x) => x.filename === filename)
+        ? prev.map((x) => (x.filename === filename ? { ...x, is_favorite: favorited } : x))
+        : prev
+    );
+  }, []);
+
+  const handleToggleOutputFavorite = useCallback(
+    async (it: GeneratedItem) => {
+      if (!it.path) return;
+      try {
+        const res = await studioApi.favoriteImage(it.path);
+        syncFavoriteAcrossOutputs(res.filename, res.favorited);
+        showToast(
+          res.favorited
+            ? t(`已收藏 ${res.filename}`, `Saved to Favorites: ${res.filename}`)
+            : t(`已取消收藏 ${res.filename}`, `Removed from Favorites: ${res.filename}`)
+        );
+      } catch (err: any) {
+        showToast(err?.message || t("收藏操作失败", "Favorite toggle failed"));
+      }
+    },
+    [showToast, syncFavoriteAcrossOutputs, t]
+  );
 
   const handleInterrupt = async () => {
     try {
@@ -743,7 +1058,7 @@ export const App: React.FC = () => {
   const showRightParams = tab === "txt2img" || tab === "img2img";
 
   const renderSidebarContent = (onItemClick?: () => void) => (
-    <div className="h-full flex flex-col p-3 select-none overflow-y-auto">
+    <div className="h-full flex flex-col p-3 select-none overflow-y-auto overscroll-contain">
       {/* Top Group: Brand + Primary Nav + Models & Engine */}
       <div className="space-y-4">
         {/* Brand Row */}
@@ -1039,6 +1354,70 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex flex-col items-center gap-1.5">
+            {/* Compact Engine Preset Switcher (e.g. F, F+, T, T+, S) when Sidebar is Collapsed */}
+            <div ref={railPresetRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setRailPresetOpen((v) => !v)}
+                title={`${t("加速档位", "Engine Preset")}: ${getEnginePresetLabel(
+                  boot?.status.preset_id || "fast"
+                )}`}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center font-mono text-[11.5px] font-bold transition cursor-pointer ${
+                  railPresetOpen
+                    ? "bg-[#1a73e8] text-white shadow-sm"
+                    : "bg-[#eef3fe] dark:bg-blue-500/18 text-[#1967d2] dark:text-blue-300 hover:bg-[#dce8fd] dark:hover:bg-blue-500/28"
+                }`}
+              >
+                {getEnginePresetShortCode(boot?.status.preset_id || "fast")}
+              </button>
+
+              {railPresetOpen && (
+                <div className="absolute left-12 bottom-0 z-50 w-64 rounded-2xl bg-white dark:bg-[#181c26] border border-[#e3e7ef] dark:border-[#2a3142] shadow-xl p-2 space-y-1 text-left">
+                  <div className="flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                    <span className="inline-flex items-center gap-1">
+                      <Zap className="w-3 h-3 text-[#1a73e8]" />
+                      <span>{t("加速档位", "Engine Preset")}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRailPresetOpen(false)}
+                      className="w-5 h-5 rounded-md hover:bg-gray-100 dark:hover:bg-white/10 flex items-center justify-center text-gray-400 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                  {(boot?.presets || []).map((pr) => {
+                    const active = boot?.status.preset_id === pr.id;
+                    return (
+                      <button
+                        key={pr.id}
+                        type="button"
+                        onClick={() => {
+                          setRailPresetOpen(false);
+                          handlePresetChange(pr.id);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition cursor-pointer ${
+                          active
+                            ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                            : "text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/8"
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <span className="w-6 text-center font-mono text-[11px] font-bold px-1 py-0.5 rounded bg-black/5 dark:bg-white/10 flex-shrink-0">
+                            {getEnginePresetShortCode(pr.id)}
+                          </span>
+                          <span className="truncate">
+                            {getEnginePresetLabel(pr.id, pr.label)}
+                          </span>
+                        </span>
+                        {active && <Check className="w-3.5 h-3.5 flex-shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => setTab("settings")}
@@ -1088,42 +1467,28 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Content Area */}
+      {/* Main Content Area (Top bar hidden on >=640px where left sidebar or collapsed rail is shown!) */}
       <div className="flex-1 min-w-0 flex flex-col h-full">
-        {/* Top Antigravity Breadcrumb Header */}
-        <header className="h-11 flex-shrink-0 px-3 sm:px-4 border-b border-[#efefef] dark:border-[#1e222d] flex items-center justify-between gap-2 bg-white/90 dark:bg-[#0e1015]/90 backdrop-blur-md">
+        {/* Mobile-Only (<640px) Compact Header */}
+        <header className="sm:hidden h-11 flex-shrink-0 px-3 border-b border-[#efefef] dark:border-[#1e222d] flex items-center justify-between gap-2 bg-white/90 dark:bg-[#0e1015]/90 backdrop-blur-md">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="sm:hidden w-8 h-8 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-600 dark:text-gray-300"
+              className="w-8 h-8 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-600 dark:text-gray-300"
             >
               <Menu className="w-4 h-4" />
             </button>
-
-            <div className="flex items-center gap-1.5 text-[13px] min-w-0">
-              <span className="text-gray-400 dark:text-gray-500 hidden sm:inline">
-                sdwebui-ng
-              </span>
-              <span className="text-gray-300 dark:text-gray-600 hidden sm:inline">/</span>
-              <span className="font-semibold text-gray-900 dark:text-white truncate">
-                {activeNav.label}
-              </span>
-            </div>
-
-            {boot?.status && (
-              <span className="hidden md:inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded-md bg-[#eef3fe] dark:bg-blue-500/15 text-[11px] font-mono text-[#1967d2] dark:text-blue-300 truncate max-w-[300px]">
-                {boot.status.model_name}
-                {boot.status.shorthash ? ` [${boot.status.shorthash}]` : ""}
-              </span>
-            )}
+            <span className="text-[13px] font-semibold text-gray-900 dark:text-white truncate">
+              {activeNav.label}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={toggleLang}
-              className="sm:hidden h-8 px-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-xs font-mono text-gray-600 dark:text-gray-300"
+              className="h-8 px-2 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-xs font-mono text-gray-600 dark:text-gray-300"
               title={t("切换语言", "Switch language")}
             >
               {lang === "en" ? "中文" : "EN"}
@@ -1131,7 +1496,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setDark((d) => !d)}
-              className="sm:hidden w-8 h-8 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-600 dark:text-gray-300"
+              className="w-8 h-8 rounded-lg hover:bg-gray-100 dark:hover:bg-white/8 flex items-center justify-center text-gray-600 dark:text-gray-300"
               title={t("切换深浅色", "Toggle theme")}
             >
               {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -1141,14 +1506,14 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={toggleParamsDrawer}
-                className={`inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
-                  paramsDrawerOpen
+                className={`inline-flex items-center gap-1 h-7.5 px-2 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                  effectiveParamsOpen
                     ? "border-[#dce3f0] dark:border-blue-500/30 bg-[#f4f7fd] dark:bg-blue-500/12 text-[#1967d2] dark:text-blue-300"
                     : "border-gray-200 dark:border-white/10 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/8"
                 }`}
               >
                 <PanelRight className="w-3.5 h-3.5" />
-                <span>{t("参数栏", "Parameters")}</span>
+                <span>{t("参数", "Params")}</span>
               </button>
             )}
           </div>
@@ -1159,7 +1524,9 @@ export const App: React.FC = () => {
           {/* Primary Scrollable Workspace */}
           <main
             className={`flex-1 min-w-0 h-full ${
-              tab === "gallery" ? "overflow-hidden p-2.5 sm:p-4" : "overflow-y-auto p-2.5 sm:p-4"
+              tab === "gallery"
+                ? "overflow-hidden p-2.5 sm:p-4"
+                : "overflow-y-auto overscroll-contain p-2.5 sm:p-4"
             }`}
           >
             {/* ==================== TAB 1: 文生图 ==================== */}
@@ -1171,6 +1538,8 @@ export const App: React.FC = () => {
                   onSelectSlot={setT2iSelSlot}
                   progress={genTarget === "txt2img" ? progress : null}
                   isGenerating={isGenerating && genTarget === "txt2img"}
+                  livePreviewEnabled={livePreviewEnabled}
+                  onToggleLivePreview={toggleLivePreview}
                   compactHeight={stageCompact}
                   onToggleCompactHeight={toggleStageCompact}
                   telemetryText={t2iTelemetry}
@@ -1185,11 +1554,7 @@ export const App: React.FC = () => {
                   onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}
                   onSendToInpaint={(it) => loadIntoImg2Img(it, "inpaint")}
                   onSendToUpscale={(it) => loadIntoUpscale(it)}
-                  onFavorite={async (it) => {
-                    if (!it.path) return;
-                    const r = await studioApi.favoriteImage(it.path);
-                    showToast(r.message);
-                  }}
+                  onFavorite={handleToggleOutputFavorite}
                 />
 
                 <Composer
@@ -1200,7 +1565,13 @@ export const App: React.FC = () => {
                   lastSeed={t2iLastSeed}
                   isGenerating={isGenerating}
                   stoppingAfterCurrent={stoppingAfterCurrent}
-                  onGenerate={runTxt2Img}
+                  queuedTasks={queueSnap?.queued_tasks || []}
+                  paramsOpen={effectiveParamsOpen}
+                  onToggleParams={toggleParamsDrawer}
+                  onGenerate={() => submitTxt2Img(false)}
+                  onEnqueue={() => submitTxt2Img(true)}
+                  onCancelQueueTask={handleCancelQueueTask}
+                  onClearQueue={handleClearQueue}
                   onInterrupt={handleInterrupt}
                   onImportPngFile={(f) => importPngParams(f, "txt2img")}
                   onAutoParsePaste={(txt, fb) => handleAutoParsePaste(txt, "txt2img", fb)}
@@ -1415,6 +1786,8 @@ export const App: React.FC = () => {
                     onSelectSlot={setI2iSelSlot}
                     progress={genTarget === "img2img" ? progress : null}
                     isGenerating={isGenerating && genTarget === "img2img"}
+                    livePreviewEnabled={livePreviewEnabled}
+                    onToggleLivePreview={toggleLivePreview}
                     compactHeight={stageCompact}
                     onToggleCompactHeight={toggleStageCompact}
                     telemetryText={i2iTelemetry}
@@ -1429,18 +1802,76 @@ export const App: React.FC = () => {
                     onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}
                     onSendToInpaint={(it) => loadIntoImg2Img(it, "inpaint")}
                     onSendToUpscale={(it) => loadIntoUpscale(it)}
-                    onFavorite={async (it) => {
-                      if (!it.path) return;
-                      const r = await studioApi.favoriteImage(it.path);
-                      showToast(r.message);
-                    }}
+                    onFavorite={handleToggleOutputFavorite}
                   />
                 </div>
 
-                {/* Inline Inpaint Controls Bar (Always accessible even when right Parameters drawer is closed) */}
-                {(i2i.mode === "inpaint" ||
-                  (i2i.mode === "inpaint_sketch" && i2i.sketch_inpaint_only)) && (
-                  <div className="rounded-2xl bg-[#f8f9fb] dark:bg-[#151821] border border-[#e5e8ef] dark:border-[#262c3b] px-3.5 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2.5 text-xs">
+                {/* Inline Key Img2Img / Inpaint Controls Bar (Denoising always upfront + Resize / Mask params) */}
+                <div className="rounded-2xl bg-[#f8f9fb] dark:bg-[#151821] border border-[#e5e8ef] dark:border-[#262c3b] px-3.5 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2.5 text-xs">
+                  {/* Key Parameter: Denoising Strength (Always visible for both img2img and inpaint!) */}
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-gray-700 dark:text-gray-200 whitespace-nowrap">
+                      {t("重绘幅度", "Denoising")}
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={i2i.denoising_strength}
+                      onChange={(e) =>
+                        setI2i((p) => ({ ...p, denoising_strength: Number(e.target.value) }))
+                      }
+                      className="agy-range w-24 sm:w-28"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={i2i.denoising_strength}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setI2i((p) => ({
+                            ...p,
+                            denoising_strength: Math.min(1, Math.max(0, Number(v.toFixed(2)))),
+                          }));
+                        }
+                      }}
+                      className="w-14 h-6.5 px-1.5 rounded-md bg-white dark:bg-[#1d2230] border border-[#e5e7ed] dark:border-white/10 text-right font-mono font-semibold text-xs text-gray-800 dark:text-gray-100 outline-none focus:border-[#1a73e8]"
+                    />
+                  </div>
+
+                  {!(
+                    i2i.mode === "inpaint" ||
+                    (i2i.mode === "inpaint_sketch" && i2i.sketch_inpaint_only)
+                  ) ? (
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                        {t("缩放模式", "Resize mode")}
+                      </span>
+                      <div className="inline-flex rounded-lg bg-white dark:bg-[#1d2230] p-0.5 border border-[#e5e7ed] dark:border-white/10">
+                        {([t("拉伸", "Resize"), t("裁剪", "Crop"), t("填充", "Fill")] as const).map(
+                          (lbl, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setI2i((p) => ({ ...p, resize_mode: idx }))}
+                              className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
+                                i2i.resize_mode === idx
+                                  ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                                  : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
                     {/* Mask Mode */}
                     <div className="flex items-center gap-1.5">
                       <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">
@@ -1577,8 +2008,9 @@ export const App: React.FC = () => {
                         />
                       </div>
                     )}
-                  </div>
-                )}
+                    </>
+                  )}
+                </div>
 
                 <Composer
                   mode="img2img"
@@ -1589,7 +2021,13 @@ export const App: React.FC = () => {
                   naturalSize={i2iNaturalSize}
                   isGenerating={isGenerating}
                   stoppingAfterCurrent={stoppingAfterCurrent}
-                  onGenerate={runImg2Img}
+                  queuedTasks={queueSnap?.queued_tasks || []}
+                  paramsOpen={effectiveParamsOpen}
+                  onToggleParams={toggleParamsDrawer}
+                  onGenerate={() => submitImg2Img(false)}
+                  onEnqueue={() => submitImg2Img(true)}
+                  onCancelQueueTask={handleCancelQueueTask}
+                  onClearQueue={handleClearQueue}
                   onInterrupt={handleInterrupt}
                   onImportPngFile={(f) => importPngParams(f, "img2img")}
                   onAutoParsePaste={(txt, fb) => handleAutoParsePaste(txt, "img2img", fb)}
@@ -1609,6 +2047,7 @@ export const App: React.FC = () => {
                 onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}
                 onSendToInpaint={(it) => loadIntoImg2Img(it, "inpaint")}
                 onSendToUpscale={(it) => loadIntoUpscale(it)}
+                onFavoriteToggled={syncFavoriteAcrossOutputs}
                 onToast={showToast}
               />
             )}
@@ -1998,6 +2437,17 @@ export const App: React.FC = () => {
                   try {
                     const res = await studioApi.updateOptions(updates);
                     setBoot((p) => (p ? { ...p, status: res.status, options: res.options } : p));
+                    if (typeof updates.live_previews_enable === "boolean") {
+                      setLivePreviewEnabled(updates.live_previews_enable);
+                      try {
+                        window.localStorage.setItem(
+                          "sdng-live-preview",
+                          updates.live_previews_enable ? "1" : "0"
+                        );
+                      } catch {
+                        // ignore
+                      }
+                    }
                   } catch (err: any) {
                     showToast(err?.message || t("保存配置失败", "Failed to save settings"));
                     throw err;
@@ -2009,40 +2459,55 @@ export const App: React.FC = () => {
 
           {/* Desktop Right Pinned Parameter Inspector Drawer */}
           {showRightParams && paramsDrawerOpen && (
-            <aside className="hidden xl:block w-[310px] flex-shrink-0 border-l border-[#efefef] dark:border-[#1e222d] bg-[#fbfcfd] dark:bg-[#11141b] p-4 overflow-y-auto">
-              <ParamsPanel
-                mode={tab === "img2img" ? "img2img" : "txt2img"}
-                state={tab === "img2img" ? i2i : t2i}
-                onChange={(patch) =>
-                  tab === "img2img"
-                    ? setI2i((p) => ({ ...p, ...patch }))
-                    : setT2i((p) => ({ ...p, ...patch }))
-                }
-                boot={boot}
-                lastSeed={tab === "img2img" ? i2iLastSeed : t2iLastSeed}
-                naturalSize={tab === "img2img" ? i2iNaturalSize : undefined}
-                onMatchImageSize={
-                  tab === "img2img"
-                    ? () => {
-                        if (i2iNaturalSize.w > 0) {
-                          setI2i((p) => ({
-                            ...p,
-                            width: snapTo8(i2iNaturalSize.w),
-                            height: snapTo8(i2iNaturalSize.h),
-                          }));
-                          showToast(
-                            t(
-                              `已恢复原生分辨率 ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`,
-                              `Restored native resolution ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`
-                            )
-                          );
-                        } else {
-                          showToast(t("请先载入原图", "Load a source image first"));
+            <aside className="hidden xl:flex w-[310px] flex-shrink-0 border-l border-[#efefef] dark:border-[#1e222d] bg-[#fbfcfd] dark:bg-[#11141b] flex-col overflow-hidden">
+              <div className="flex-shrink-0 px-4 py-2.5 border-b border-[#eef0f4] dark:border-white/8 flex items-center justify-between">
+                <span className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+                  {t("参数栏", "Parameters")}
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleParamsDrawer}
+                  title={t("收起参数栏", "Collapse parameters")}
+                  className="w-7 h-7 rounded-lg hover:bg-gray-200/60 dark:hover:bg-white/8 flex items-center justify-center text-gray-500 cursor-pointer"
+                >
+                  <PanelRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0 p-4 overflow-y-auto overscroll-contain">
+                <ParamsPanel
+                  mode={tab === "img2img" ? "img2img" : "txt2img"}
+                  state={tab === "img2img" ? i2i : t2i}
+                  onChange={(patch) =>
+                    tab === "img2img"
+                      ? setI2i((p) => ({ ...p, ...patch }))
+                      : setT2i((p) => ({ ...p, ...patch }))
+                  }
+                  boot={boot}
+                  lastSeed={tab === "img2img" ? i2iLastSeed : t2iLastSeed}
+                  naturalSize={tab === "img2img" ? i2iNaturalSize : undefined}
+                  onMatchImageSize={
+                    tab === "img2img"
+                      ? () => {
+                          if (i2iNaturalSize.w > 0) {
+                            setI2i((p) => ({
+                              ...p,
+                              width: snapTo8(i2iNaturalSize.w),
+                              height: snapTo8(i2iNaturalSize.h),
+                            }));
+                            showToast(
+                              t(
+                                `已恢复原生分辨率 ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`,
+                                `Restored native resolution ${snapTo8(i2iNaturalSize.w)}×${snapTo8(i2iNaturalSize.h)}`
+                              )
+                            );
+                          } else {
+                            showToast(t("请先载入原图", "Load a source image first"));
+                          }
                         }
-                      }
-                    : undefined
-                }
-              />
+                      : undefined
+                  }
+                />
+              </div>
             </aside>
           )}
 
@@ -2053,7 +2518,7 @@ export const App: React.FC = () => {
                 className="fixed inset-0 bg-black/40 backdrop-blur-2xs"
                 onClick={() => setMobileParamsOpen(false)}
               />
-              <aside className="relative z-10 w-[320px] max-w-[88vw] h-full bg-white dark:bg-[#13161e] border-l border-[#e6e8ee] dark:border-[#242936] p-4 overflow-y-auto shadow-2xl">
+              <aside className="relative z-10 w-[320px] max-w-[88vw] h-full bg-white dark:bg-[#13161e] border-l border-[#e6e8ee] dark:border-[#242936] p-4 overflow-y-auto overscroll-contain shadow-2xl">
                 <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#eef0f4] dark:border-white/8">
                   <span className="text-xs font-semibold">
                     {t("参数面板", "Parameters")}

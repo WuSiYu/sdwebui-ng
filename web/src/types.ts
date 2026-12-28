@@ -44,6 +44,7 @@ export interface BootstrapData {
   pixel_upscalers: string[];
   browser_sources: string[];
   options: Record<string, any>;
+  queue?: QueueSnapshot;
 }
 
 export interface GeneratedItem {
@@ -55,6 +56,46 @@ export interface GeneratedItem {
   infotext: string;
   width: number;
   height: number;
+  is_favorite?: boolean;
+}
+
+export interface QueueTaskSummary {
+  task_id: number;
+  mode: "txt2img" | "img2img";
+  summary: string;
+  batch_count: number;
+  width: number;
+  height: number;
+  status: string;
+  created_at: number;
+}
+
+export interface QueueCompletedTask {
+  task_id: number;
+  mode: "txt2img" | "img2img";
+  summary: string;
+  batch_count: number;
+  width: number;
+  height: number;
+  status: "completed" | "failed" | "cancelled";
+  items: GeneratedItem[];
+  elapsed_sec: number;
+  done_steps: number;
+  timings_ms: Record<string, number>;
+  error?: string | null;
+  finished_at: number;
+}
+
+export interface QueueSnapshot {
+  active_task: QueueTaskSummary | null;
+  queued_tasks: QueueTaskSummary[];
+  queued_count: number;
+  last_finished_task_id: number;
+  finished_tasks: QueueCompletedTask[];
+  latest_completed?: {
+    txt2img?: QueueCompletedTask;
+    img2img?: QueueCompletedTask;
+  };
 }
 
 export interface GenerationResponse {
@@ -78,6 +119,7 @@ export interface ProgressState {
   completed_images: number;
   total_images: number;
   new_items: GeneratedItem[];
+  queue?: QueueSnapshot;
 }
 
 export interface GalleryItem {
@@ -88,6 +130,7 @@ export interface GalleryItem {
   size_kb: number;
   infotext: string;
   parsed: Record<string, any>;
+  is_favorite?: boolean;
 }
 
 export interface GalleryResponse {

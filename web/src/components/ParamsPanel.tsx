@@ -159,28 +159,6 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
             className="agy-range w-full"
           />
         </div>
-
-        {mode === "img2img" && (
-          <div>
-            <div className="flex justify-between mb-1">
-              <span className="text-gray-500 dark:text-gray-400">
-                {t("重绘幅度 Denoising", "Denoising strength")}
-              </span>
-              <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
-                {i2i.denoising_strength}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={i2i.denoising_strength}
-              onChange={(e) => onChange({ denoising_strength: Number(e.target.value) })}
-              className="agy-range w-full"
-            />
-          </div>
-        )}
       </section>
 
       {/* Dimensions & Batch */}
@@ -280,7 +258,7 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
               {t("生成张数 Batch count", "Batch count")}
             </span>
             <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
-              {t(`数量：${state.batch_count}`, `Count: ${state.batch_count}`)}
+              x{state.batch_count}
             </span>
           </div>
           <BatchCountSelector
@@ -325,8 +303,27 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
       {mode === "img2img" && (
         <section className="space-y-3 pt-4 border-t border-[#eef0f4] dark:border-white/8">
           <h3 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
-            {t("缩放与蒙版", "Resize & Mask")}
+            {t("重绘与蒙版", "Denoise & Mask")}
           </h3>
+          <div>
+            <div className="flex justify-between mb-1">
+              <span className="text-gray-500 dark:text-gray-400">
+                {t("重绘幅度 Denoising", "Denoising strength")}
+              </span>
+              <span className="font-mono font-semibold text-gray-800 dark:text-gray-100">
+                {i2i.denoising_strength}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={i2i.denoising_strength}
+              onChange={(e) => onChange({ denoising_strength: Number(e.target.value) })}
+              className="agy-range w-full"
+            />
+          </div>
           <div>
             <span className="block text-gray-500 dark:text-gray-400 mb-1">
               {t("缩放模式", "Resize mode")}

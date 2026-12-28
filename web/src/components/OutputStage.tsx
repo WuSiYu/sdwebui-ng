@@ -7,6 +7,8 @@ import {
   ChevronsUpDown,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Image as ImageIcon,
   LayoutGrid,
   Maximize2,
@@ -25,6 +27,8 @@ interface OutputStageProps {
   onSelectSlot: (slot: StageSlot) => void;
   progress: ProgressState | null;
   isGenerating: boolean;
+  livePreviewEnabled: boolean;
+  onToggleLivePreview: () => void;
   compactHeight: boolean;
   onToggleCompactHeight: () => void;
   telemetryText?: string;
@@ -41,6 +45,8 @@ export const OutputStage: React.FC<OutputStageProps> = ({
   onSelectSlot,
   progress,
   isGenerating,
+  livePreviewEnabled,
+  onToggleLivePreview,
   compactHeight,
   onToggleCompactHeight,
   telemetryText,
@@ -161,8 +167,8 @@ export const OutputStage: React.FC<OutputStageProps> = ({
     isGenerating && totalBatchImages > items.length ? totalBatchImages : displayCount;
 
   return (
-    <div className="flex flex-col gap-2.5">
-      {/* Output Stage Container (Supports Portrait Full Height or Compact Landscape Height) */}
+    <div className="@container flex flex-col gap-2.5">
+      {/* Output Stage Container (Supports Full Height or Compact Height) */}
       <div
         className={`relative w-full ${
           compactHeight
@@ -229,11 +235,35 @@ export const OutputStage: React.FC<OutputStageProps> = ({
 
               <button
                 type="button"
+                onClick={onToggleLivePreview}
+                title={
+                  livePreviewEnabled
+                    ? t("实时预览：已开启（点击关闭）", "Live preview: On (click to disable)")
+                    : t("实时预览：已关闭（点击开启）", "Live preview: Off (click to enable)")
+                }
+                className={`inline-flex items-center gap-1 rounded-full backdrop-blur-md border px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer ${
+                  livePreviewEnabled
+                    ? "bg-white/88 dark:bg-[#181c24]/88 border-black/8 dark:border-white/10 text-gray-700 dark:text-gray-200 hover:bg-white dark:hover:bg-[#222733]"
+                    : "bg-gray-200/80 dark:bg-white/6 border-black/6 dark:border-white/8 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300"
+                }`}
+              >
+                {livePreviewEnabled ? (
+                  <Eye className="w-3.5 h-3.5 text-[#1a73e8] dark:text-blue-400" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5" />
+                )}
+                <span className={`hidden sm:inline ${livePreviewEnabled ? "" : "line-through"}`}>
+                  {t("预览", "Preview")}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={onToggleCompactHeight}
                 title={
                   compactHeight
-                    ? t("恢复纵向高度", "Restore portrait stage height")
-                    : t("缩减为横向框", "Compact landscape stage height")
+                    ? t("展开预览框高度", "Expand stage height")
+                    : t("收紧预览框高度", "Compact stage height")
                 }
                 className={`inline-flex items-center gap-1 rounded-full backdrop-blur-md border px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer ${
                   compactHeight
@@ -247,7 +277,7 @@ export const OutputStage: React.FC<OutputStageProps> = ({
                   <ChevronsDownUp className="w-3.5 h-3.5" />
                 )}
                 <span className="hidden sm:inline">
-                  {compactHeight ? t("竖框", "Tall") : t("横框", "Compact")}
+                  {compactHeight ? t("展开", "Expand") : t("紧凑", "Compact")}
                 </span>
               </button>
             </div>
@@ -306,7 +336,7 @@ export const OutputStage: React.FC<OutputStageProps> = ({
                       : "border-blue-300/70 dark:border-blue-500/30 hover:border-[#1a73e8]"
                   }`}
                 >
-                  {progress?.preview_url ? (
+                  {livePreviewEnabled && progress?.preview_url ? (
                     <img
                       src={progress.preview_url}
                       alt="Live"
@@ -392,7 +422,7 @@ export const OutputStage: React.FC<OutputStageProps> = ({
               )}
 
               {isViewingLive ? (
-                progress?.preview_url ? (
+                livePreviewEnabled && progress?.preview_url ? (
                   <img
                     src={progress.preview_url}
                     alt="Live Preview"
@@ -401,6 +431,11 @@ export const OutputStage: React.FC<OutputStageProps> = ({
                 ) : (
                   <div className="relative z-[1] flex flex-col items-center justify-center text-gray-400 gap-2">
                     <Sparkles className="w-5 h-5 text-[#1a73e8] animate-pulse" />
+                    {!livePreviewEnabled && (
+                      <span className="text-xs text-gray-400 dark:text-gray-500">
+                        {t("实时预览已关闭", "Live preview off")}
+                      </span>
+                    )}
                   </div>
                 )
               ) : (
@@ -457,7 +492,7 @@ export const OutputStage: React.FC<OutputStageProps> = ({
                         : "border-blue-300 dark:border-blue-500/40 opacity-85 hover:opacity-100"
                     }`}
                   >
-                    {progress?.preview_url ? (
+                    {livePreviewEnabled && progress?.preview_url ? (
                       <img
                         src={progress.preview_url}
                         alt=""
@@ -475,10 +510,10 @@ export const OutputStage: React.FC<OutputStageProps> = ({
         )}
       </div>
 
-      {/* Action Toolbar for Completed Image */}
+      {/* Action Toolbar for Completed Image (Auto-hides Copy & Download when container is narrow to prevent 2-row wrap) */}
       {current && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             {onSendToImg2Img && (
               <button
                 type="button"
@@ -513,15 +548,29 @@ export const OutputStage: React.FC<OutputStageProps> = ({
               <button
                 type="button"
                 onClick={() => onFavorite(current)}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[#e5e7eb] dark:border-[#282e3c] bg-white dark:bg-[#171a22] hover:bg-[#f4f5f7] dark:hover:bg-[#202430] text-xs font-medium text-gray-700 dark:text-gray-200 transition cursor-pointer"
+                className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                  current.is_favorite
+                    ? "border-amber-300 dark:border-amber-500/40 bg-amber-50/85 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : "border-[#e5e7eb] dark:border-[#282e3c] bg-white dark:bg-[#171a22] hover:bg-[#f4f5f7] dark:hover:bg-[#202430] text-gray-700 dark:text-gray-200"
+                }`}
               >
-                <Star className="w-3.5 h-3.5 text-gray-500" />
-                <span>{t("收藏", "Favorite")}</span>
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    current.is_favorite
+                      ? "fill-amber-400 text-amber-500"
+                      : "text-gray-500"
+                  }`}
+                />
+                <span>
+                  {current.is_favorite
+                    ? t("已收藏", "Favorited")
+                    : t("收藏", "Favorite")}
+                </span>
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="hidden @[560px]:flex items-center gap-1.5 flex-shrink-0">
             {current.infotext && (
               <button
                 type="button"
