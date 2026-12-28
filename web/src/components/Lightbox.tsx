@@ -1,18 +1,29 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, Minimize2, ScanSearch, Star, X } from "lucide-react";
 import { useI18n } from "../i18n";
+
+export interface LightboxItemMeta {
+  url: string;
+  path?: string;
+  filename?: string;
+  is_favorite?: boolean;
+}
 
 interface LightboxProps {
   urls: string[];
+  items?: LightboxItemMeta[];
   initialIndex: number;
   onIndexChange?: (idx: number) => void;
+  onToggleFavorite?: (idx: number) => void;
   onClose: () => void;
 }
 
 export const Lightbox: React.FC<LightboxProps> = ({
   urls,
+  items,
   initialIndex,
   onIndexChange,
+  onToggleFavorite,
   onClose,
 }) => {
   const { t } = useI18n();
@@ -86,10 +97,12 @@ export const Lightbox: React.FC<LightboxProps> = ({
   const toggleDetailZoom = useCallback(
     (cx: number, cy: number) => {
       const { scale, fitScale } = stateRef.current;
-      if (scale > fitScale * 1.12) {
+      if (scale > fitScale * 1.08) {
         fitToScreen(natRef.current.w, natRef.current.h);
       } else {
-        zoomAt(Math.max(fitScale * 2.4, 1.0), cx, cy);
+        // Jump to exact 1:1 (100% native pixels); if image is already smaller than viewport, zoom 2x
+        const target = fitScale >= 0.92 ? fitScale * 2.0 : 1.0;
+        zoomAt(target, cx, cy);
       }
     },
     [fitToScreen, zoomAt]
@@ -348,10 +361,13 @@ export const Lightbox: React.FC<LightboxProps> = ({
   }, [fitToScreen, handleCleanTap, stepImage, urls.length, zoomAt]);
 
   const currentUrl = urls[curIdx] || "";
+  const curMeta = items?.[curIdx];
+  const canFavorite = Boolean(onToggleFavorite && curMeta?.path);
+  const isFavorited = Boolean(curMeta?.is_favorite);
   const downloadUrl = currentUrl
     ? `${currentUrl}${currentUrl.includes("?") ? "&" : "?"}download=1`
     : "";
-  const isZoomed = transform.scale > transform.fitScale * 1.12;
+  const isZoomed = transform.scale > transform.fitScale * 1.08;
   const pct = Math.round(transform.scale * 100);
 
   return (
@@ -372,11 +388,50 @@ export const Lightbox: React.FC<LightboxProps> = ({
                 (stageRef.current?.clientHeight || window.innerHeight) * 0.5
               )
             }
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-white/14 hover:bg-white/24 border border-white/20 text-xs font-medium text-white transition cursor-pointer"
+            title={
+              isZoomed
+                ? t("恢复适应屏幕", "Fit to screen")
+                : t("按 1:1 原始像素查看", "View 1:1 actual pixels")
+            }
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-white/14 hover:bg-white/24 border border-white/20 text-xs font-medium text-white transition cursor-pointer"
           >
-            <Search className="w-3.5 h-3.5" />
-            <span>{isZoomed ? t("适配", "Fit") : "2.4×"}</span>
+            {isZoomed ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>{t("适配", "Fit")}</span>
+              </>
+            ) : (
+              <>
+                <ScanSearch className="w-3.5 h-3.5" />
+                <span className="font-mono">1:1</span>
+              </>
+            )}
           </button>
+          {canFavorite && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleFavorite?.(curIdx);
+              }}
+              title={
+                isFavorited
+                  ? t("已收藏（点击取消收藏）", "Favorited (click to remove)")
+                  : t("收藏图片", "Save to Favorites")
+              }
+              className={`inline-flex items-center justify-center w-9 h-9 rounded-full border transition cursor-pointer ${
+                isFavorited
+                  ? "bg-amber-500/28 hover:bg-amber-500/38 border-amber-400/55 text-amber-300"
+                  : "bg-white/14 hover:bg-white/24 border-white/20 text-white"
+              }`}
+            >
+              <Star
+                className={`w-4 h-4 ${
+                  isFavorited ? "fill-amber-400 text-amber-400" : ""
+                }`}
+              />
+            </button>
+          )}
           <a
             href={downloadUrl}
             download

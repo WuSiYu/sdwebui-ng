@@ -217,4 +217,10 @@ class ImageBrowserIndex:
         if new_root not in target.resolve().parents:
             return "Read-only protection: legacy outputs directory cannot be deleted."
         target.unlink()
+        fav_copy = self._favorites_dir() / target.name
+        if fav_copy.is_file() and fav_copy.resolve() != target.resolve():
+            try:
+                fav_copy.unlink()
+            except OSError:
+                pass
         return f"Deleted: {target.name}"

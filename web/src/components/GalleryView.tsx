@@ -17,13 +17,16 @@ import {
 import { studioApi } from "../api";
 import { useI18n } from "../i18n";
 import type { GalleryItem } from "../types";
+import type { LightboxItemMeta } from "./Lightbox";
 
 interface GalleryViewProps {
   sources: string[];
   onOpenLightbox: (
     urls: string[],
     index: number,
-    onIndexChange?: (idx: number) => void
+    onIndexChange?: (idx: number) => void,
+    items?: LightboxItemMeta[],
+    onToggleFavorite?: (idx: number) => Promise<boolean | undefined>
   ) => void;
   onSendToTxt2Img: (item: GalleryItem) => void;
   onSendToImg2Img: (item: GalleryItem) => void;
@@ -217,6 +220,46 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
   const selected = selectedIdx !== null ? items[selectedIdx] || null : null;
   const allUrls = items.map((it) => it.url);
+  const isFavSource = source === "New: Favorites" || source === "New: Favorites ⭐";
+  const itemsRef = useRef<GalleryItem[]>(items);
+  itemsRef.current = items;
+
+  const openGalleryLightbox = (startIdx: number) => {
+    const metaList: LightboxItemMeta[] = items.map((it) => ({
+      url: it.url,
+      path: it.path,
+      filename: it.filename,
+      is_favorite: it.is_favorite,
+    }));
+    onOpenLightbox(
+      allUrls,
+      startIdx,
+      (nextIdx) => setSelectedIdx(nextIdx),
+      metaList,
+      async (idx: number) => {
+        const target = itemsRef.current[idx];
+        if (!target?.path) return undefined;
+        try {
+          const res = await studioApi.favoriteImage(target.path);
+          onFavoriteToggled?.(res.filename, res.favorited);
+          setItems((prev) =>
+            prev.map((it) =>
+              it.filename === res.filename ? { ...it, is_favorite: res.favorited } : it
+            )
+          );
+          onToast(
+            res.favorited
+              ? t(`已收藏 ${res.filename}`, `Saved to Favorites: ${res.filename}`)
+              : t(`已取消收藏 ${res.filename}`, `Removed from Favorites: ${res.filename}`)
+          );
+          return res.favorited;
+        } catch (err: any) {
+          onToast(err?.message || t("收藏操作失败", "Favorite toggle failed"));
+          return undefined;
+        }
+      }
+    );
+  };
 
   const executeConfirmedDelete = async () => {
     if (!confirmDeleteItem || deleting) return;
@@ -447,9 +490,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                       type="button"
                       data-active={active ? "true" : undefined}
                       onClick={() => setSelectedIdx(idx)}
-                      onDoubleClick={() =>
-                        onOpenLightbox(allUrls, idx, (nextIdx) => setSelectedIdx(nextIdx))
-                      }
+                      onDoubleClick={() => openGalleryLightbox(idx)}
                       className={`group relative aspect-[2/3] rounded-xl overflow-hidden bg-[#f7f8fa] dark:bg-[#161922] border text-left transition ${
                         active
                           ? "border-2 border-[#1a73e8] dark:border-blue-400 shadow-sm"
@@ -608,9 +649,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 if (rect.width < 24) return;
                 const relX = (e.clientX - rect.left) / rect.width;
                 if (relX >= 0.25 && relX <= 0.75) {
-                  onOpenLightbox(allUrls, selectedIdx, (nextIdx) =>
-                    setSelectedIdx(nextIdx)
-                  );
+                  openGalleryLightbox(selectedIdx);
                 } else if (items.length > 1) {
                   stepSelected(relX < 0.25 ? -1 : 1);
                 }
@@ -767,14 +806,16 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   {selected.is_favorite ? t("已收藏", "Favorited") : t("收藏", "Favorite")}
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteItem(selected)}
-                className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-100/70 font-medium cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className="truncate">{t("删除", "Delete")}</span>
-              </button>
+              {!isFavSource && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteItem(selected)}
+                  className="inline-flex items-center justify-center gap-1.5 h-8.5 px-2 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-100/70 font-medium cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span className="truncate">{t("删除", "Delete")}</span>
+                </button>
+              )}
             </div>
 
             {/* Copyable Raw Infotext */}

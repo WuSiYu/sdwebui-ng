@@ -76,6 +76,13 @@ class TestQueueAndFavorites(unittest.TestCase):
             # Original image in txt2img-images must remain untouched!
             self.assertTrue(img_path.is_file())
 
+            # 3. Re-favorite, then delete original image -> both original and favorites copy must be deleted cleanly
+            ib.toggle_favorite(str(img_path))
+            self.assertTrue(fav_copy.is_file())
+            ib.delete_image(str(img_path))
+            self.assertFalse(img_path.exists())
+            self.assertFalse(fav_copy.exists())
+
     def test_queue_enqueue_cancel_and_reconnect_snapshot(self) -> None:
         gate = threading.Event()
 

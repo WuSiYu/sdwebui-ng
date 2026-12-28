@@ -27,7 +27,7 @@ import { useI18n } from "./i18n";
 import { Composer } from "./components/Composer";
 import { GalleryView } from "./components/GalleryView";
 import { InpaintCanvas } from "./components/InpaintCanvas";
-import { Lightbox } from "./components/Lightbox";
+import { Lightbox, type LightboxItemMeta } from "./components/Lightbox";
 import { OutputStage, type StageSlot } from "./components/OutputStage";
 import { ParamsPanel } from "./components/ParamsPanel";
 import { ResolutionInput } from "./components/ResolutionInput";
@@ -84,6 +84,94 @@ function getEnginePresetShortCode(presetId: string): string {
   }
 }
 
+const VALID_TABS: readonly TabId[] = [
+  "txt2img",
+  "img2img",
+  "gallery",
+  "upscale",
+  "inspector",
+  "settings",
+];
+
+const DEFAULT_T2I_STATE: Txt2ImgState = {
+  prompt: "",
+  negative_prompt: "",
+  steps: 25,
+  sampler_name: "DPM++ 2M",
+  scheduler: "Automatic",
+  cfg_scale: 8.0,
+  cfg_rescale: 0.0,
+  seed: -1,
+  subseed: -1,
+  subseed_strength: 0.0,
+  width: 1024,
+  height: 1536,
+  batch_count: 1,
+  batch_size: 1,
+  clip_skip: 2,
+  enable_hr: false,
+  hr_scale: 2.0,
+  hr_upscaler: "SwinIR_4x.v2",
+  hr_second_pass_steps: 0,
+  hr_resize_x: 0,
+  hr_resize_y: 0,
+  denoising_strength: 0.5,
+};
+
+const DEFAULT_I2I_STATE: Img2ImgState = {
+  mode: "img2img",
+  maskSourceMode: "sketch",
+  init_image: null,
+  init_path: null,
+  mask_image: null,
+  sketch_image: null,
+  sketch_alpha: 0.85,
+  sketch_inpaint_only: true,
+  mask_blur: 4,
+  inpaint_mask_invert: false,
+  inpainting_fill: 1,
+  inpaint_full_res: false,
+  inpaint_full_res_padding: 64,
+  inpaint_region_cache: true,
+  resize_mode: 0,
+  prompt: "",
+  negative_prompt: "",
+  steps: 20,
+  sampler_name: "DPM++ 2M",
+  scheduler: "Karras",
+  cfg_scale: 7.0,
+  cfg_rescale: 0.0,
+  denoising_strength: 0.75,
+  seed: -1,
+  subseed: -1,
+  subseed_strength: 0.0,
+  width: 1024,
+  height: 1536,
+  batch_count: 1,
+  batch_size: 1,
+  clip_skip: 2,
+};
+
+function loadDraftFromStorage<T extends Record<string, any>>(key: string, defaults: T): { state: T; found: boolean } {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return { state: defaults, found: false };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return { state: { ...defaults, ...parsed }, found: true };
+    }
+  } catch {
+    // ignore corrupt localStorage
+  }
+  return { state: defaults, found: false };
+}
+
+function buildStudioFileUrl(filePath: string): string {
+  const parts = filePath.split(/[/\\]/);
+  const name = parts[parts.length - 1] || "image.png";
+  return `/api/studio/file/${encodeURIComponent(name)}?path=${encodeURIComponent(filePath)}`;
+}
+
 export const App: React.FC = () => {
   const { lang, toggleLang, t } = useI18n();
   const navItems = PRIMARY_NAV_SPECS.map((n) => ({
@@ -115,7 +203,22 @@ export const App: React.FC = () => {
     }
   }, [dark]);
 
-  const [tab, setTab] = useState<TabId>("txt2img");
+  const [tab, setTab] = useState<TabId>(() => {
+    try {
+      const saved = window.localStorage.getItem("sdng-active-tab") as TabId | null;
+      if (saved && VALID_TABS.includes(saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return "txt2img";
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("sdng-active-tab", tab);
+    } catch {
+      // ignore
+    }
+  }, [tab]);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     try {
       const v = window.localStorage.getItem("sdng-sidebar-open");
@@ -248,12 +351,14 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  // Lightbox State (source-linked + live index sync back to parent stage/gallery!)
+  // Lightbox State (source-linked + live index & favorite sync back to stage/gallery!)
   const [lightbox, setLightbox] = useState<{
     source: "txt2img" | "img2img" | "static";
     urls: string[];
+    items?: LightboxItemMeta[];
     index: number;
     onIndexChange?: (idx: number) => void;
+    onToggleFavorite?: (idx: number) => Promise<boolean | undefined> | void;
   } | null>(null);
 
   // Generation, Server-Backed Queue & Reconnect Recovery State
@@ -268,86 +373,117 @@ export const App: React.FC = () => {
   const activeTaskIdRef = useRef<number>(-1);
   const lastFinishedTaskIdRef = useRef<number>(0);
 
-  // txt2img State
-  const [t2i, setT2i] = useState<Txt2ImgState>({
-    prompt: "",
-    negative_prompt: "",
-    steps: 25,
-    sampler_name: "DPM++ 2M",
-    scheduler: "Automatic",
-    cfg_scale: 8.0,
-    cfg_rescale: 0.0,
-    seed: -1,
-    subseed: -1,
-    subseed_strength: 0.0,
-    width: 1024,
-    height: 1536,
-    batch_count: 1,
-    batch_size: 1,
-    clip_skip: 2,
-    enable_hr: false,
-    hr_scale: 2.0,
-    hr_upscaler: "SwinIR_4x.v2",
-    hr_second_pass_steps: 0,
-    hr_resize_x: 0,
-    hr_resize_y: 0,
-    denoising_strength: 0.5,
+  // Real-time localStorage Draft Persistence Flags
+  const hadT2iDraftRef = useRef<boolean>(false);
+  const hadI2iDraftRef = useRef<boolean>(false);
+  const hadUpscaleDraftRef = useRef<boolean>(false);
+
+  // txt2img State (Restored from browser localStorage if available)
+  const [t2i, setT2i] = useState<Txt2ImgState>(() => {
+    const res = loadDraftFromStorage("sdng-draft-t2i", DEFAULT_T2I_STATE);
+    hadT2iDraftRef.current = res.found;
+    return res.state;
   });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("sdng-draft-t2i", JSON.stringify(t2i));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [t2i]);
+
   const [t2iOutputs, setT2iOutputs] = useState<GeneratedItem[]>([]);
   const [t2iSelSlot, setT2iSelSlot] = useState<StageSlot>(0);
   const [t2iTelemetry, setT2iTelemetry] = useState("");
   const [t2iLastSeed, setT2iLastSeed] = useState(-1);
 
-  // img2img / Inpaint State
-  const [i2i, setI2i] = useState<Img2ImgState>({
-    mode: "img2img",
-    maskSourceMode: "sketch",
-    init_image: null,
-    init_path: null,
-    mask_image: null,
-    sketch_image: null,
-    sketch_alpha: 0.85,
-    sketch_inpaint_only: true,
-    mask_blur: 4,
-    inpaint_mask_invert: false,
-    inpainting_fill: 1,
-    inpaint_full_res: false,
-    inpaint_full_res_padding: 64,
-    inpaint_region_cache: true,
-    resize_mode: 0,
-    prompt: "",
-    negative_prompt: "",
-    steps: 20,
-    sampler_name: "DPM++ 2M",
-    scheduler: "Karras",
-    cfg_scale: 7.0,
-    cfg_rescale: 0.0,
-    denoising_strength: 0.75,
-    seed: -1,
-    subseed: -1,
-    subseed_strength: 0.0,
-    width: 1024,
-    height: 1536,
-    batch_count: 1,
-    batch_size: 1,
-    clip_skip: 2,
+  // img2img / Inpaint State (Restored from browser localStorage if available)
+  const [i2i, setI2i] = useState<Img2ImgState>(() => {
+    const res = loadDraftFromStorage("sdng-draft-i2i", DEFAULT_I2I_STATE);
+    hadI2iDraftRef.current = res.found;
+    return res.state;
   });
-  const [i2iPreviewUrl, setI2iPreviewUrl] = useState<string | null>(null);
+  const [i2iPreviewUrl, setI2iPreviewUrl] = useState<string | null>(() => {
+    if (i2i.init_image) return i2i.init_image;
+    if (i2i.init_path) return buildStudioFileUrl(i2i.init_path);
+    return null;
+  });
   const [i2iNaturalSize, setI2iNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const i2iLoadSeqRef = useRef<number>(0);
+
+  // Probe natural dimensions if i2i source image was restored from localStorage
+  useEffect(() => {
+    if (!i2iPreviewUrl) return;
+    const im = new Image();
+    im.onload = () => {
+      if (im.naturalWidth > 0 && im.naturalHeight > 0) {
+        setI2iNaturalSize((prev) =>
+          prev.w === 0 && prev.h === 0 ? { w: im.naturalWidth, h: im.naturalHeight } : prev
+        );
+      }
+    };
+    im.src = i2iPreviewUrl;
+    // Only probe once on mount for restored preview
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    try {
+      const MAX_B64 = 524288;
+      const safePayload: Img2ImgState = {
+        ...i2i,
+        init_image:
+          i2i.init_image && i2i.init_image.length <= MAX_B64 ? i2i.init_image : null,
+        mask_image:
+          i2i.mask_image && i2i.mask_image.length <= MAX_B64 ? i2i.mask_image : null,
+        sketch_image:
+          i2i.sketch_image && i2i.sketch_image.length <= MAX_B64 ? i2i.sketch_image : null,
+      };
+      window.localStorage.setItem("sdng-draft-i2i", JSON.stringify(safePayload));
+    } catch {
+      try {
+        window.localStorage.setItem(
+          "sdng-draft-i2i",
+          JSON.stringify({ ...i2i, init_image: null, mask_image: null, sketch_image: null })
+        );
+      } catch {
+        // ignore
+      }
+    }
+  }, [i2i]);
+
   const [i2iOutputs, setI2iOutputs] = useState<GeneratedItem[]>([]);
   const [i2iSelSlot, setI2iSelSlot] = useState<StageSlot>(0);
   const [i2iTelemetry, setI2iTelemetry] = useState("");
   const [i2iLastSeed, setI2iLastSeed] = useState(-1);
 
-  // Upscale (Extras) State — Default SwinIR v2 (SwinIR_4x.v2) @ 2.0x
+  // Upscale (Extras) State — Default SwinIR v2 (SwinIR_4x.v2) @ 2.0x, persisted in localStorage
   const [extSrcUrl, setExtSrcUrl] = useState<string | null>(null);
   const [extSrcData, setExtSrcData] = useState<{ dataUrl?: string; path?: string }>({});
   const [extSrcSize, setExtSrcSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-  const [extScale, setExtScale] = useState(2.0);
-  const [extUp1, setExtUp1] = useState("SwinIR_4x.v2");
-  const [extUp2, setExtUp2] = useState("None");
-  const [extUp2Vis, setExtUp2Vis] = useState(0.0);
+  const initialUpscaleDraft = useRef(
+    loadDraftFromStorage("sdng-draft-upscale", {
+      scale: 2.0,
+      up1: "SwinIR_4x.v2",
+      up2: "None",
+      up2Vis: 0.0,
+    })
+  );
+  hadUpscaleDraftRef.current = initialUpscaleDraft.current.found;
+  const [extScale, setExtScale] = useState<number>(initialUpscaleDraft.current.state.scale);
+  const [extUp1, setExtUp1] = useState<string>(initialUpscaleDraft.current.state.up1);
+  const [extUp2, setExtUp2] = useState<string>(initialUpscaleDraft.current.state.up2);
+  const [extUp2Vis, setExtUp2Vis] = useState<number>(initialUpscaleDraft.current.state.up2Vis);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "sdng-draft-upscale",
+        JSON.stringify({ scale: extScale, up1: extUp1, up2: extUp2, up2Vis: extUp2Vis })
+      );
+    } catch {
+      // ignore
+    }
+  }, [extScale, extUp1, extUp2, extUp2Vis]);
   const [extOut, setExtOut] = useState<{
     url: string;
     path?: string;
@@ -480,8 +616,12 @@ export const App: React.FC = () => {
         setBoot(data);
         if (typeof data.options?.CLIP_stop_at_last_layers === "number") {
           const cs = data.options.CLIP_stop_at_last_layers;
-          setT2i((p) => ({ ...p, clip_skip: cs }));
-          setI2i((p) => ({ ...p, clip_skip: cs }));
+          if (!hadT2iDraftRef.current) {
+            setT2i((p) => ({ ...p, clip_skip: cs }));
+          }
+          if (!hadI2iDraftRef.current) {
+            setI2i((p) => ({ ...p, clip_skip: cs }));
+          }
         }
         try {
           const storedPreview = window.localStorage.getItem("sdng-live-preview");
@@ -500,14 +640,18 @@ export const App: React.FC = () => {
           const pref = data.pixel_upscalers.includes("SwinIR_4x.v2")
             ? "SwinIR_4x.v2"
             : data.pixel_upscalers[0];
-          setExtUp1(pref);
+          if (!hadUpscaleDraftRef.current) {
+            setExtUp1(pref);
+          } else {
+            setExtUp1((cur) => (data.pixel_upscalers.includes(cur) ? cur : pref));
+          }
           setT2i((p) => ({
             ...p,
-            hr_upscaler: data.upscalers.includes("SwinIR_4x.v2")
+            hr_upscaler: data.upscalers.includes(p.hr_upscaler)
+              ? p.hr_upscaler
+              : data.upscalers.includes("SwinIR_4x.v2")
               ? "SwinIR_4x.v2"
-              : data.upscalers.includes(p.hr_upscaler)
-                ? p.hr_upscaler
-                : "Latent",
+              : "Latent",
           }));
         }
 
@@ -1295,7 +1439,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Full-Screen Pinch-Zoom Lightbox (live-updates URL list & syncs flipped index back to stage/gallery!) */}
+      {/* Full-Screen Pinch-Zoom Lightbox (live-updates URL list, favorite status & syncs flipped index!) */}
       {lightbox && (
         <Lightbox
           urls={
@@ -1305,8 +1449,44 @@ export const App: React.FC = () => {
               ? i2iOutputs.map((x) => x.url)
               : lightbox.urls
           }
+          items={
+            lightbox.source === "txt2img" && t2iOutputs.length > 0
+              ? t2iOutputs
+              : lightbox.source === "img2img" && i2iOutputs.length > 0
+              ? i2iOutputs
+              : lightbox.items
+          }
           initialIndex={lightbox.index}
           onIndexChange={lightbox.onIndexChange}
+          onToggleFavorite={
+            lightbox.source === "txt2img"
+              ? (idx) => {
+                  const target = t2iOutputs[idx];
+                  if (target) handleToggleOutputFavorite(target);
+                }
+              : lightbox.source === "img2img"
+              ? (idx) => {
+                  const target = i2iOutputs[idx];
+                  if (target) handleToggleOutputFavorite(target);
+                }
+              : lightbox.onToggleFavorite
+              ? async (idx) => {
+                  const nextFav = await lightbox.onToggleFavorite?.(idx);
+                  if (typeof nextFav === "boolean") {
+                    setLightbox((prev) =>
+                      prev && prev.items
+                        ? {
+                            ...prev,
+                            items: prev.items.map((it, i) =>
+                              i === idx ? { ...it, is_favorite: nextFav } : it
+                            ),
+                          }
+                        : prev
+                    );
+                  }
+                }
+              : undefined
+          }
           onClose={() => setLightbox(null)}
         />
       )}
@@ -1506,14 +1686,14 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={toggleParamsDrawer}
-                className={`inline-flex items-center gap-1 h-7.5 px-2 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                className={`inline-flex items-center gap-1 h-7.5 px-2.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
                   effectiveParamsOpen
                     ? "border-[#dce3f0] dark:border-blue-500/30 bg-[#f4f7fd] dark:bg-blue-500/12 text-[#1967d2] dark:text-blue-300"
                     : "border-gray-200 dark:border-white/10 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/8"
                 }`}
               >
                 <PanelRight className="w-3.5 h-3.5" />
-                <span>{t("参数", "Params")}</span>
+                <span>{t("参数栏", "Parameters")}</span>
               </button>
             )}
           </div>
@@ -2040,8 +2220,15 @@ export const App: React.FC = () => {
             {tab === "gallery" && (
               <GalleryView
                 sources={boot?.browser_sources || ["New: All"]}
-                onOpenLightbox={(urls, index, onIndexChange) =>
-                  setLightbox({ source: "static", urls, index, onIndexChange })
+                onOpenLightbox={(urls, index, onIndexChange, items, onToggleFavorite) =>
+                  setLightbox({
+                    source: "static",
+                    urls,
+                    items,
+                    index,
+                    onIndexChange,
+                    onToggleFavorite,
+                  })
                 }
                 onSendToTxt2Img={sendGalleryToTxt2Img}
                 onSendToImg2Img={(it) => loadIntoImg2Img(it, "img2img")}

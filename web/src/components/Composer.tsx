@@ -227,7 +227,7 @@ export const Composer: React.FC<ComposerProps> = ({
           onImportPngFile(f);
         }
       }}
-      className={`relative rounded-[22px] bg-white dark:bg-[#151821] border transition-all duration-200 px-4 pt-2.5 pb-3 ${
+      className={`@container relative rounded-[22px] bg-white dark:bg-[#151821] border transition-all duration-200 px-4 pt-2.5 pb-3 ${
         dragOver
           ? "border-[#1a73e8] shadow-[0_8px_30px_rgba(26,115,232,0.18)]"
           : "border-[#dce3f0] dark:border-[#283044] shadow-[0_4px_24px_rgba(37,99,235,0.06),0_1px_2px_rgba(15,23,42,0.03)] focus-within:border-[#93c5fd] dark:focus-within:border-blue-500/60 focus-within:shadow-[0_8px_30px_rgba(37,99,235,0.12)]"
@@ -253,20 +253,20 @@ export const Composer: React.FC<ComposerProps> = ({
             "载入最后一张生成图片的参数（不含 Seed）",
             "Load parameters from last generated image (excluding Seed)"
           )}
-          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
+          className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
         >
-          <History className="w-3.5 h-3.5" />
-          <span>{t("上次参数", "Last Params")}</span>
+          <History className="w-3.5 h-3.5 flex-shrink-0" />
+          <span className="hidden @[620px]:inline">{t("上次参数", "Last Params")}</span>
         </button>
 
         <button
           type="button"
           onClick={() => fileRef.current?.click()}
           title={t("从 PNG 读取参数", "Import parameters from PNG")}
-          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
+          className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8 transition cursor-pointer"
         >
-          <ImageUp className="w-3.5 h-3.5" />
-          <span>{t("导图", "Import PNG")}</span>
+          <ImageUp className="w-3.5 h-3.5 flex-shrink-0" />
+          <span className="hidden @[620px]:inline">{t("导图", "Import PNG")}</span>
         </button>
 
         {(state.prompt || state.negative_prompt) && (
@@ -299,6 +299,21 @@ export const Composer: React.FC<ComposerProps> = ({
 
         <button
           type="button"
+          onClick={() => setOpenPop((p) => (p === "seed" ? null : "seed"))}
+          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            openPop === "seed" || state.seed !== -1
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
+              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
+          }`}
+        >
+          <span className="font-mono max-w-[130px] truncate">
+            {state.seed === -1 ? "Seed" : `Seed ${state.seed}`}
+          </span>
+          <ChevronDown className="w-3 h-3 opacity-65" />
+        </button>
+
+        <button
+          type="button"
           onClick={() => setOpenPop((p) => (p === "sampling" ? null : "sampling"))}
           className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
             openPop === "sampling"
@@ -309,21 +324,6 @@ export const Composer: React.FC<ComposerProps> = ({
           <span>
             {state.sampler_name} · {state.steps} · CFG {state.cfg_scale}
             {mode === "img2img" ? ` · ${t("重绘", "Denoise")} ${i2i.denoising_strength}` : ""}
-          </span>
-          <ChevronDown className="w-3 h-3 opacity-65" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setOpenPop((p) => (p === "seed" ? null : "seed"))}
-          className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
-            openPop === "seed" || state.seed !== -1
-              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300"
-              : "bg-[#f4f6f9] dark:bg-white/6 text-gray-700 dark:text-gray-300 hover:bg-gray-200/70 dark:hover:bg-white/10"
-          }`}
-        >
-          <span className="font-mono max-w-[130px] truncate">
-            {state.seed === -1 ? "Seed" : `Seed ${state.seed}`}
           </span>
           <ChevronDown className="w-3 h-3 opacity-65" />
         </button>
@@ -356,6 +356,7 @@ export const Composer: React.FC<ComposerProps> = ({
           <ChevronDown className="w-3 h-3 opacity-65" />
         </button>
 
+        {/* Only show Parameters toggle here when top mobile header (<640px) is hidden (`sm:inline-flex`) */}
         {onToggleParams && (
           <button
             type="button"
@@ -365,14 +366,14 @@ export const Composer: React.FC<ComposerProps> = ({
                 ? t("收起右侧参数栏", "Close right parameters panel")
                 : t("展开右侧参数栏", "Open right parameters panel")
             }
-            className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
+            className={`hidden sm:inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium transition cursor-pointer ${
               paramsOpen
                 ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
                 : "bg-[#f4f6f9] dark:bg-white/6 text-gray-600 dark:text-gray-400 hover:bg-gray-200/70 dark:hover:bg-white/10"
             }`}
           >
             <PanelRight className="w-3.5 h-3.5" />
-            <span>{t("参数栏", "Params")}</span>
+            <span>{t("参数栏", "Parameters")}</span>
           </button>
         )}
 
