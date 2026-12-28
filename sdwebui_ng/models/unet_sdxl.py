@@ -109,8 +109,11 @@ class _Upsample(nn.Module):
         super().__init__()
         self.conv = nn.Conv2d(channels, channels, 3, padding=1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = F.interpolate(x, scale_factor=2.0, mode="nearest")
+    def forward(self, x: torch.Tensor, output_size: tuple[int, int] | None = None) -> torch.Tensor:
+        if output_size is not None and (x.shape[2] * 2 != output_size[0] or x.shape[3] * 2 != output_size[1]):
+            x = F.interpolate(x, size=output_size, mode="nearest")
+        else:
+            x = F.interpolate(x, scale_factor=2.0, mode="nearest")
         return self.conv(x)
 
 
@@ -729,6 +732,9 @@ class SDXLUNetModel(nn.Module):
                         attn_backend=attn_backend,
                         enable_fp8=enable_fp8,
                     )
+                elif isinstance(mod, _Upsample):
+                    target_hw = (hs[-1].shape[2], hs[-1].shape[3]) if hs else None
+                    h = mod(h, output_size=target_hw)
                 else:
                     h = mod(h)
             # output_blocks[5] finishes upsampling back to Level-0 (1/1 latent res, 640 channels),
@@ -827,6 +833,9 @@ class SDXLUNetModel(nn.Module):
                         attn_backend=attn_backend,
                         enable_fp8=enable_fp8,
                     )
+                elif isinstance(mod, _Upsample):
+                    target_hw = (hs[-1].shape[2], hs[-1].shape[3]) if hs else None
+                    h = mod(h, output_size=target_hw)
                 else:
                     h = mod(h)
 
