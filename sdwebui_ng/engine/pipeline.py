@@ -537,7 +537,8 @@ class SDXLPipelineManager:
 
                 t_lora = time.perf_counter()
                 self._prepare_conditioner_on_gpu()
-                clean_prompt, loras = extract_loras_from_prompt(p.prompt)
+                uncommented_prompt = strip_prompt_comments(p.prompt, enabled=self.opts.enable_prompt_comments)
+                clean_prompt, loras = extract_loras_from_prompt(uncommented_prompt)
                 lora_hashes = self.lora_manager.apply_loras(
                     loras,
                     on_te_changed=bundle.conditioner.clear_cache,
@@ -1062,7 +1063,8 @@ class SDXLPipelineManager:
                 assert self.runner is not None
 
                 self._prepare_conditioner_on_gpu()
-                clean_prompt, loras = extract_loras_from_prompt(p.prompt)
+                uncommented_prompt = strip_prompt_comments(p.prompt, enabled=self.opts.enable_prompt_comments)
+                clean_prompt, loras = extract_loras_from_prompt(uncommented_prompt)
                 lora_hashes = self.lora_manager.apply_loras(
                     loras,
                     on_te_changed=bundle.conditioner.clear_cache,

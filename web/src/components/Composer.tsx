@@ -1,8 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  AlertTriangle,
   ArrowLeftRight,
   ArrowUp,
+  Check,
   ChevronDown,
+  Code2,
   History,
   ImageUp,
   ListPlus,
@@ -14,6 +18,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Wand2,
   X,
 } from "lucide-react";
 import type {
@@ -28,7 +33,13 @@ import {
   looksLikeGenerationParams,
   snapTo8,
 } from "../utils/prompt";
+import {
+  analyzePromptSyntax,
+  applyAllUnescapedTagParenFixes,
+  type PromptSpecialContext,
+} from "../utils/promptSyntax";
 import { BatchCountSelector } from "./BatchCountSelector";
+import { PromptEditor } from "./PromptEditor";
 import { ResolutionInput } from "./ResolutionInput";
 
 const SIZE_PRESETS = [
@@ -63,11 +74,27 @@ interface ComposerProps {
   onLoadLastParams: () => void;
 }
 
-function fitTextareaHeight(el: HTMLTextAreaElement | null, minPx: number, maxPx: number) {
-  if (!el) return;
-  el.style.height = "0px";
-  const next = Math.min(maxPx, Math.max(minPx, el.scrollHeight));
-  el.style.height = `${next}px`;
+const PROMPT_MONO_KEY = "sdng-prompt-mono";
+const PROMPT_MONO_EVENT = "sdng-prompt-mono-change";
+
+function getSpecialBadgeColors(kind: PromptSpecialContext["kind"]): string {
+  switch (kind) {
+    case "alternate":
+    case "scheduled":
+      return "bg-teal-500/12 dark:bg-teal-400/16 text-teal-700 dark:text-teal-300 border-teal-500/25";
+    case "lora":
+      return "bg-purple-500/12 dark:bg-purple-400/16 text-purple-700 dark:text-purple-300 border-purple-500/25";
+    case "break":
+      return "bg-indigo-500/12 dark:bg-indigo-400/16 text-indigo-700 dark:text-indigo-300 border-indigo-500/25";
+    case "emphasis":
+      return "bg-[#eef3fe] dark:bg-blue-500/18 text-[#1967d2] dark:text-blue-300 border-[#1a73e8]/25";
+    case "deemphasis":
+      return "bg-slate-500/10 dark:bg-white/8 text-slate-600 dark:text-slate-300 border-slate-400/25";
+    case "escaped":
+    case "comment":
+    default:
+      return "bg-gray-100 dark:bg-white/8 text-gray-600 dark:text-gray-300 border-gray-300/40 dark:border-white/10";
+  }
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -104,35 +131,49 @@ export const Composer: React.FC<ComposerProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [loraWeight, setLoraWeight] = useState(0.8);
   const [loraFilter, setLoraFilter] = useState("");
+  const [monospace, setMonospace] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(PROMPT_MONO_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [activeField, setActiveField] = useState<"prompt" | "negative_prompt" | null>(null);
+  const [posCursor, setPosCursor] = useState<number | null>(null);
+  const [negCursor, setNegCursor] = useState<number | null>(null);
+  const [diagIdx, setDiagIdx] = useState(0);
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const posRef = useRef<HTMLTextAreaElement | null>(null);
   const negRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const syncHeights = useCallback(() => {
-    fitTextareaHeight(posRef.current, 104, 440);
-    fitTextareaHeight(negRef.current, 60, 260);
+  useEffect(() => {
+    const onMonoSync = () => {
+      try {
+        setMonospace(window.localStorage.getItem(PROMPT_MONO_KEY) === "1");
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener(PROMPT_MONO_EVENT, onMonoSync);
+    window.addEventListener("storage", onMonoSync);
+    return () => {
+      window.removeEventListener(PROMPT_MONO_EVENT, onMonoSync);
+      window.removeEventListener("storage", onMonoSync);
+    };
   }, []);
 
-  useLayoutEffect(() => {
-    syncHeights();
-  }, [state.prompt, state.negative_prompt, syncHeights]);
-
-  useEffect(() => {
-    window.addEventListener("resize", syncHeights);
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined" && wrapRef.current) {
-      ro = new ResizeObserver(() => {
-        syncHeights();
-      });
-      ro.observe(wrapRef.current);
+  const toggleMonospace = () => {
+    const next = !monospace;
+    setMonospace(next);
+    try {
+      window.localStorage.setItem(PROMPT_MONO_KEY, next ? "1" : "0");
+      window.dispatchEvent(new Event(PROMPT_MONO_EVENT));
+    } catch {
+      // ignore
     }
-    return () => {
-      window.removeEventListener("resize", syncHeights);
-      ro?.disconnect();
-    };
-  }, [syncHeights]);
+  };
 
   useEffect(() => {
     if (!openPop) return;
@@ -166,6 +207,90 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const t2i = state as Txt2ImgState;
   const i2i = state as Img2ImgState;
+  const enableHrFlag = mode === "txt2img" && Boolean(t2i.enable_hr);
+  const knownLoras = boot ? boot.loras : undefined;
+
+  const posAnalysis = useMemo(
+    () =>
+      analyzePromptSyntax(state.prompt, {
+        knownLoras,
+        steps: state.steps,
+        enableHr: enableHrFlag,
+        cursorOffset: activeField === "prompt" ? posCursor : null,
+      }),
+    [state.prompt, knownLoras, state.steps, enableHrFlag, activeField, posCursor]
+  );
+
+  const negAnalysis = useMemo(
+    () =>
+      analyzePromptSyntax(state.negative_prompt, {
+        knownLoras,
+        steps: state.steps,
+        enableHr: enableHrFlag,
+        cursorOffset: activeField === "negative_prompt" ? negCursor : null,
+      }),
+    [state.negative_prompt, knownLoras, state.steps, enableHrFlag, activeField, negCursor]
+  );
+
+  const allDiagnostics = useMemo(() => {
+    const list = [
+      ...posAnalysis.diagnostics.map((d) => ({ ...d, field: "prompt" as const })),
+      ...negAnalysis.diagnostics.map((d) => ({ ...d, field: "negative_prompt" as const })),
+    ];
+    list.sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === "error" ? -1 : 1;
+      if (a.field !== b.field) return a.field === "prompt" ? -1 : 1;
+      return a.start - b.start;
+    });
+    return list;
+  }, [posAnalysis.diagnostics, negAnalysis.diagnostics]);
+
+  const totalTagParenFixes =
+    posAnalysis.unescapedTagParenFixes.length + negAnalysis.unescapedTagParenFixes.length;
+
+  const handleEscapeAllTagParens = () => {
+    const patch: Partial<Txt2ImgState & Img2ImgState> = {};
+    if (posAnalysis.unescapedTagParenFixes.length > 0) {
+      patch.prompt = applyAllUnescapedTagParenFixes(
+        state.prompt,
+        posAnalysis.unescapedTagParenFixes
+      );
+    }
+    if (negAnalysis.unescapedTagParenFixes.length > 0) {
+      patch.negative_prompt = applyAllUnescapedTagParenFixes(
+        state.negative_prompt,
+        negAnalysis.unescapedTagParenFixes
+      );
+    }
+    onChange(patch);
+  };
+
+  const activeDiag =
+    allDiagnostics.length > 0 ? allDiagnostics[diagIdx % allDiagnostics.length] : null;
+
+  const focusDiagnostic = () => {
+    if (!allDiagnostics.length) return;
+    const idx = diagIdx % allDiagnostics.length;
+    const d = allDiagnostics[idx];
+    const targetEl = d.field === "prompt" ? posRef.current : negRef.current;
+    if (targetEl) {
+      targetEl.focus();
+      targetEl.setSelectionRange(d.start, d.end);
+      if (d.field === "prompt") setPosCursor(d.start);
+      else setNegCursor(d.start);
+    }
+    if (allDiagnostics.length > 1) {
+      setDiagIdx((idx + 1) % allDiagnostics.length);
+    }
+  };
+
+  const activeCursorInfo =
+    activeField === "prompt"
+      ? posAnalysis.cursorInfo
+      : activeField === "negative_prompt"
+      ? negAnalysis.cursorInfo
+      : null;
+
   const hasNativeSize = mode === "img2img" && Boolean(naturalSize && naturalSize.w > 0 && naturalSize.h > 0);
   const nativeW = hasNativeSize && naturalSize ? snapTo8(naturalSize.w) : 0;
   const nativeH = hasNativeSize && naturalSize ? snapTo8(naturalSize.h) : 0;
@@ -267,6 +392,24 @@ export const Composer: React.FC<ComposerProps> = ({
         >
           <ImageUp className="w-3.5 h-3.5 flex-shrink-0" />
           <span className="hidden @[620px]:inline">{t("导图", "Import PNG")}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleMonospace}
+          title={
+            monospace
+              ? t("切换回默认比例字体", "Switch to default proportional font")
+              : t("切换提示词为等宽字体 (Monospace)", "Switch prompt inputs to monospace font")
+          }
+          className={`inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+            monospace
+              ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+              : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/8"
+          }`}
+        >
+          <Code2 className="w-3.5 h-3.5 flex-shrink-0" />
+          <span className="hidden @[620px]:inline">{t("等宽", "Mono")}</span>
         </button>
 
         {(state.prompt || state.negative_prompt) && (
@@ -946,33 +1089,190 @@ export const Composer: React.FC<ComposerProps> = ({
         </div>
       )}
 
-      {/* Auto-Expanding Positive Prompt (auto-recognizes pasted A1111 parameters or PNG image) */}
-      <textarea
-        ref={posRef}
-        rows={4}
+      {/* Auto-Expanding Syntax-Highlighted Positive Prompt */}
+      <PromptEditor
+        textareaRef={posRef}
         value={state.prompt}
-        onChange={(e) => onChange({ prompt: e.target.value })}
+        spans={posAnalysis.spans}
+        variant="positive"
+        monospace={monospace}
+        minHeight={104}
+        maxHeight={440}
+        onChange={(nextVal) => onChange({ prompt: nextVal })}
+        onCursorChange={setPosCursor}
+        onFocusField={() => setActiveField("prompt")}
+        onBlurField={() => setActiveField((prev) => (prev === "prompt" ? null : prev))}
         onPaste={handlePromptPaste}
         onKeyDown={(e) => handleKeyDown(e, "prompt")}
         placeholder={t(
           "正向提示词（可直接粘贴整段生成参数或 PNG 图片自动识别）...",
           "Positive prompt (paste full generation parameters or a PNG image to auto-parse)..."
         )}
-        className="w-full min-h-[104px] max-h-[440px] overflow-y-auto bg-transparent resize-none border-0 outline-none text-[14.5px] leading-relaxed text-[#111827] dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500"
       />
 
-      {/* Auto-Expanding Negative Prompt */}
+      {/* Auto-Expanding Syntax-Highlighted Negative Prompt */}
       <div className="border-t border-dashed border-[#eef0f4] dark:border-white/8 pt-2 mt-1.5">
-        <textarea
-          ref={negRef}
-          rows={2}
+        <PromptEditor
+          textareaRef={negRef}
           value={state.negative_prompt}
-          onChange={(e) => onChange({ negative_prompt: e.target.value })}
+          spans={negAnalysis.spans}
+          variant="negative"
+          monospace={monospace}
+          minHeight={60}
+          maxHeight={260}
+          onChange={(nextVal) => onChange({ negative_prompt: nextVal })}
+          onCursorChange={setNegCursor}
+          onFocusField={() => setActiveField("negative_prompt")}
+          onBlurField={() =>
+            setActiveField((prev) => (prev === "negative_prompt" ? null : prev))
+          }
           onKeyDown={(e) => handleKeyDown(e, "negative_prompt")}
           placeholder={t("反向提示词...", "Negative prompt...")}
-          className="w-full min-h-[60px] max-h-[260px] overflow-y-auto bg-transparent resize-none border-0 outline-none text-[13px] leading-relaxed text-gray-600 dark:text-gray-300 placeholder:text-gray-400 dark:placeholder:text-gray-500"
         />
       </div>
+
+      {/* Non-Intrusive Syntax Diagnostics & Live Cursor Context Bar */}
+      {(state.prompt.length > 0 || state.negative_prompt.length > 0) && (
+        <div className="mt-1.5 pt-1.5 border-t border-[#f2f4f8] dark:border-white/6 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 min-h-[22px] text-[11px]">
+          {/* Left: Syntax Diagnostics & 1-Click Fix */}
+          <div className="flex items-center gap-1.5 min-w-0 max-w-full">
+            {activeDiag ? (
+              <>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={focusDiagnostic}
+                  title={t(
+                    allDiagnostics.length > 1
+                      ? "点击跳转定位，再次点击切换下一处问题"
+                      : "点击跳转定位到问题位置",
+                    "Click to jump to diagnostic span"
+                  )}
+                  className={`inline-flex items-center gap-1 min-w-0 max-w-full text-left rounded-md px-1.5 py-0.5 transition cursor-pointer ${
+                    activeDiag.severity === "error"
+                      ? "text-red-600 dark:text-red-400 bg-red-500/8 hover:bg-red-500/14"
+                      : "text-amber-700 dark:text-amber-300 bg-amber-500/10 hover:bg-amber-500/16"
+                  }`}
+                >
+                  {activeDiag.severity === "error" ? (
+                    <AlertCircle className="w-3 h-3 flex-shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3 h-3 flex-shrink-0" />
+                  )}
+                  {allDiagnostics.length > 1 && (
+                    <span className="font-mono text-[10px] opacity-80 flex-shrink-0">
+                      {(diagIdx % allDiagnostics.length) + 1}/{allDiagnostics.length}
+                    </span>
+                  )}
+                  <span className="opacity-75 flex-shrink-0">
+                    {activeDiag.field === "prompt"
+                      ? t("[正向]", "[Pos]")
+                      : t("[反向]", "[Neg]")}
+                  </span>
+                  <span className="truncate">
+                    {t(activeDiag.messageZh, activeDiag.messageEn)}
+                  </span>
+                </button>
+
+                {totalTagParenFixes > 0 && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleEscapeAllTagParens}
+                    title={t(
+                      "将所有疑似 Danbooru 消歧义标签的括号自动转义为 \\(...\\)",
+                      "Escape all unescaped Danbooru tag parentheses as \\(...\\)"
+                    )}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 font-medium transition cursor-pointer flex-shrink-0"
+                  >
+                    <Wand2 className="w-3 h-3" />
+                    <span>
+                      {t(
+                        totalTagParenFixes > 1
+                          ? `一键转义 (${totalTagParenFixes})`
+                          : "一键转义 \\( \\)",
+                        totalTagParenFixes > 1
+                          ? `Escape (${totalTagParenFixes})`
+                          : "Escape \\( \\)"
+                      )}
+                    </span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-gray-400 dark:text-gray-500 select-none">
+                <Check className="w-3 h-3 text-emerald-500/80" />
+                <span>{t("语法正常", "Syntax OK")}</span>
+              </span>
+            )}
+          </div>
+
+          {/* Right: Live Cursor Effective Weight & Special Syntax Context */}
+          <div className="ml-auto flex items-center gap-1.5 flex-shrink-0 max-w-full">
+            {activeCursorInfo ? (
+              <>
+                {activeCursorInfo.specialContext && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10.5px] leading-tight ${getSpecialBadgeColors(
+                      activeCursorInfo.specialContext.kind
+                    )}`}
+                  >
+                    <span className="font-medium">
+                      {t(
+                        activeCursorInfo.specialContext.badgeZh,
+                        activeCursorInfo.specialContext.badgeEn
+                      )}
+                    </span>
+                    {(activeCursorInfo.specialContext.detailZh ||
+                      activeCursorInfo.specialContext.detailEn) && (
+                      <span className="opacity-80 hidden sm:inline">
+                        ·{" "}
+                        {t(
+                          activeCursorInfo.specialContext.detailZh || "",
+                          activeCursorInfo.specialContext.detailEn || ""
+                        )}
+                      </span>
+                    )}
+                  </span>
+                )}
+
+                {!activeCursorInfo.specialContext?.hideWeight && (
+                  <span className="inline-flex items-center gap-1.5 text-gray-500 dark:text-gray-400">
+                    {activeCursorInfo.tokenText && (
+                      <span className="font-mono max-w-[150px] truncate text-gray-600 dark:text-gray-300">
+                        {activeCursorInfo.tokenText}
+                      </span>
+                    )}
+                    <span
+                      title={t(
+                        "当前光标处词条的实际乘算等效权重（可用 Ctrl+↑/↓ 调整）",
+                        "Effective cumulative attention weight at cursor (Ctrl+↑/↓ to adjust)"
+                      )}
+                      className={`font-mono px-1.5 py-0.5 rounded-md text-[10.5px] leading-tight ${
+                        activeCursorInfo.effectiveWeight > 1.805
+                          ? "bg-red-500/15 text-red-700 dark:text-red-300 font-semibold"
+                          : activeCursorInfo.effectiveWeight > 1.38
+                          ? "bg-amber-500/15 text-amber-800 dark:text-amber-200 font-semibold"
+                          : activeCursorInfo.effectiveWeight > 1.005
+                          ? "bg-[#eef3fe] dark:bg-blue-500/20 text-[#1967d2] dark:text-blue-300 font-semibold"
+                          : activeCursorInfo.effectiveWeight < 0.995
+                          ? "bg-slate-500/10 dark:bg-white/8 text-slate-600 dark:text-slate-300 font-medium"
+                          : "bg-gray-100 dark:bg-white/6 text-gray-500 dark:text-gray-400"
+                      }`}
+                    >
+                      {activeCursorInfo.effectiveWeight.toFixed(2)}×
+                    </span>
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-gray-400/75 dark:text-gray-500/75 select-none hidden sm:inline">
+                {t("Ctrl+↑/↓ 调整词权重", "Ctrl+↑/↓ adjust weight")}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
